@@ -1,0 +1,100 @@
+<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+<meta name="theme-color" content="#080e1b">
+<title>Drift</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="manifest" href="manifest.json">
+<meta name="description" content="Drift — live location sharing with friends in a private room, on a tilted 3D city map.">
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
+<link href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet"><script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<style>
+:root{--g:rgba(17,23,44,.78);--ink:#eef1ff;--dim:#98a2c6;--line:rgba(255,255,255,.12);--a:#ffb648;--danger:#ff7a9c;--focus:#ffb648;--ease:cubic-bezier(.22,1,.36,1);--shadow-chip:0 10px 28px rgba(2,6,18,.38),0 2px 8px rgba(2,6,18,.22);--shadow-sheet:0 28px 64px rgba(2,6,18,.48),0 6px 20px rgba(2,6,18,.28)}
+[data-m=obsidian]{--g:rgba(14,15,18,.82);--dim:#9aa0ab}
+[data-m=daylight]{--g:rgba(255,255,255,.84);--ink:#14182b;--dim:#4b5266;--line:rgba(20,24,43,.18);--focus:#b45309;--shadow-chip:0 10px 28px rgba(20,24,43,.16),0 2px 8px rgba(20,24,43,.10);--shadow-sheet:0 28px 64px rgba(20,24,43,.20),0 6px 20px rgba(20,24,43,.12)}
+*{box-sizing:border-box;margin:0;padding:0}html,body{height:100%;height:100dvh;overflow:hidden;font-family:'Space Grotesk',system-ui,sans-serif;color:var(--ink);overscroll-behavior:none;line-height:1.45}
+#map,#c{position:fixed;inset:0;width:100%;height:100%}#c{pointer-events:none;touch-action:none}.maplibregl-ctrl-attrib{font-size:9px}.maplibregl-ctrl-top-left{top:calc(64px + env(safe-area-inset-top,0px))}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}button:focus-visible,input:focus-visible{outline:none;box-shadow:0 0 0 2px var(--g),0 0 0 4.5px var(--focus)}
+button{transition:transform .12s ease,background .15s ease,border-color .18s ease}
+button:active{transform:scale(.96)}
+.g{background:var(--g);border:1px solid var(--line);backdrop-filter:blur(18px) saturate(1.45);-webkit-backdrop-filter:blur(18px) saturate(1.45);box-shadow:var(--shadow-chip),inset 0 1px 0 rgba(255,255,255,.07)}
+[data-m=daylight] .g{box-shadow:var(--shadow-chip),inset 0 1px 0 rgba(255,255,255,.65)}
+#who{position:fixed;left:max(14px,env(safe-area-inset-left,0px));top:calc(14px + env(safe-area-inset-top,0px));border-radius:999px;padding:10px 16px;font-weight:700;min-height:44px}
+#who span{font-weight:400;color:var(--dim);margin-left:8px}
+#orbs{position:fixed;right:max(14px,env(safe-area-inset-right,0px));top:calc(14px + env(safe-area-inset-top,0px));display:grid;gap:10px}
+#orbs button{width:46px;height:46px;border-radius:50%;font-size:13px;font-weight:700}
+#dock,#sheet,#list,#ask{position:fixed;left:max(10px,env(safe-area-inset-left,0px));right:max(10px,env(safe-area-inset-right,0px));margin:auto;max-width:430px;border-radius:28px;padding:16px;box-shadow:var(--shadow-sheet),inset 0 1px 0 rgba(255,255,255,.07)}
+[data-m=daylight] #dock,[data-m=daylight] #sheet,[data-m=daylight] #ask,[data-m=daylight] #list{box-shadow:var(--shadow-sheet),inset 0 1px 0 rgba(255,255,255,.65)}
+#dock{bottom:calc(10px + env(safe-area-inset-bottom,0px))}
+#list{top:calc(68px + env(safe-area-inset-top,0px));max-height:min(64dvh,540px);overflow-y:auto;overscroll-behavior:contain}
+#ask,#sheet{bottom:calc(10px + env(safe-area-inset-bottom,0px));z-index:3;max-height:calc(100dvh - 76px - env(safe-area-inset-top,0px));overflow-y:auto;overscroll-behavior:contain}
+#ask{bottom:calc(10px + env(safe-area-inset-bottom,0px) + var(--kb,0px))}
+[hidden]{display:none!important}
+.row{display:flex;gap:8px;align-items:center;justify-content:space-between}
+b.t{font-size:23px;line-height:1.15;letter-spacing:-.025em}small{color:var(--dim);font-size:13px}
+.n{font-family:'JetBrains Mono',monospace;font-variant-numeric:tabular-nums}
+.seg{display:flex;flex:1;background:var(--line);border-radius:22px;padding:3px}
+.seg button{flex:1;min-height:44px;padding:10px 2px;border-radius:19px;font-size:13px;transition:background .18s ease,color .18s ease}
+.seg [aria-pressed=true]{background:var(--ink);color:#141a30;font-weight:700}
+[data-m=daylight] .seg [aria-pressed=true]{color:#fff}
+.go{background:var(--a);color:#1b1204;border-radius:22px;padding:12px 16px;font-weight:700;min-height:48px}
+.alt{background:var(--line);border-radius:22px;padding:12px 16px;min-height:48px}
+.go:hover{filter:brightness(1.06)}
+#x,#shut{width:48px;height:48px;padding:0;display:grid;place-items:center;flex:none}
+#share{min-width:88px;text-align:center}
+#why{color:var(--dim);font-size:15px;line-height:1.55}
+#stats{color:var(--dim);font-size:14px}
+#list button{display:flex;width:100%;justify-content:space-between;padding:11px 10px;border-radius:16px}
+#list button:active{background:var(--line)}
+#msg{word-break:break-all;font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--dim);min-height:1.35em}
+#roomCode{font-family:'JetBrains Mono',monospace;letter-spacing:.08em}
+.field{width:100%;background:rgba(8,14,27,.55);border:1px solid var(--line);border-radius:14px;padding:12px 14px;color:var(--ink);font:inherit;font-size:16px;transition:border-color .18s ease}
+.field:focus{border-color:color-mix(in srgb,var(--a) 60%,transparent)}
+[data-m=daylight] .field{background:rgba(255,255,255,.88);border-color:rgba(20,24,43,.22)}
+.field::placeholder{color:var(--dim)}
+.stack{display:grid;gap:8px;margin:12px 0}
+.stack label{font-size:11px;letter-spacing:.07em;text-transform:uppercase;font-weight:600;color:var(--dim)}
+.stack label .field{margin-top:6px}
+#toastContainer{position:fixed;top:calc(66px + env(safe-area-inset-top,0px));left:50%;transform:translateX(-50%);z-index:50;display:flex;flex-direction:column;gap:8px;pointer-events:none;max-width:92vw}
+.toast{pointer-events:auto;background:var(--g);border:1px solid var(--line);backdrop-filter:blur(18px);color:var(--ink);padding:10px 18px;border-radius:99px;font-size:13px;font-weight:500;display:flex;gap:8px;align-items:center;box-shadow:0 10px 30px rgba(0,0,0,.4)}
+.toast-error{border-color:#ff7a9c;color:#ff8fa3}
+.toast-fadeout{opacity:0;transform:translateY(-8px);transition:.25s}
+[data-m=daylight] .toast-error{border-color:#d92d20;color:#b42318}
+@media (prefers-reduced-motion:no-preference){
+ #dock:not([hidden]),#sheet:not([hidden]),#ask:not([hidden]),#card:not([hidden]),#list:not([hidden]){animation:rise .24s var(--ease)}
+ #orbs button{animation:rise .3s var(--ease) backwards}
+ #orbs button:nth-child(2){animation-delay:.03s}#orbs button:nth-child(3){animation-delay:.06s}#orbs button:nth-child(4){animation-delay:.09s}
+ @keyframes rise{from{opacity:0;transform:translateY(14px) scale(.985)}}
+ .toast{animation:toast-in .22s var(--ease)}
+ @keyframes toast-in{from{opacity:0;transform:translateY(-8px) scale(.96)}}
+}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important}}
+</style></head><body data-m="fiord">
+<div id="map"></div><canvas id="c" aria-hidden="true"></canvas>
+<div id="toastContainer" aria-live="polite"></div>
+<button id="who" class="g" hidden aria-expanded="false" aria-controls="list"><span id="whoName" style="margin-left:0;font-weight:700;color:inherit">drift</span><span id="whoCount">not joined</span></button>
+<div id="list" class="g" hidden></div>
+<div id="orbs"><button class="g" id="north" aria-label="Face north">N</button><button class="g" id="tilt" aria-label="Toggle 3D">2D</button><button class="g" id="style" aria-label="Change map style">◐</button><button class="g" id="me" aria-label="Center on me">◎</button></div>
+<div id="ask" class="g"><b class="t">Find your people</b><p id="why" style="margin:8px 0 2px">Join a room with a code from a friend, or create your own. Your location is only shared with people in that room, and only while sharing is on.</p>
+<div class="stack">
+<label>Your name<input id="yourName" class="field" maxlength="40" placeholder="e.g. Tanish" autocomplete="off"></label>
+<label>Room code<div class="row" style="margin-top:6px;justify-content:flex-start"><input id="roomCode" class="field" maxlength="80" placeholder="Enter code or paste an invite link" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" style="flex:1;text-transform:uppercase"><button class="alt" id="newRoom" type="button">New room</button></div></label>
+</div>
+<div class="row"><button class="go" id="allow" style="flex:1">Use my location</button><button class="alt" id="demo">View only</button></div></div>
+<div id="dock" class="g" hidden>
+ <div id="card" hidden><div class="row"><b class="t" id="name"></b><button id="x" class="alt" aria-label="Close">✕</button></div>
+  <p class="n" id="stats" style="margin:6px 0 12px"></p>
+  <div class="row" style="margin-bottom:12px"><button class="go" id="meet" style="flex:1">Meet halfway</button><button class="alt" id="follow">Follow</button></div>
+  <a id="directions" class="alt" href="#" target="_blank" rel="noopener" hidden style="display:block;text-align:center;text-decoration:none;margin-bottom:12px">Directions</a></div>
+ <div class="row"><div class="seg" id="seg" role="group" aria-label="Location precision"><button aria-pressed="true">Exact</button><button aria-pressed="false">Fuzzy</button><button aria-pressed="false">Hidden</button></div><button class="go n" id="share">Share</button></div>
+</div>
+<div id="sheet" class="g" hidden><div class="row"><b class="t">Share your location</b><button id="shut" class="alt" aria-label="Close">✕</button></div>
+ <p style="margin:6px 0 4px"><small id="sheetRoom">Sharing stops by itself when time runs out, and only people in this room can see you.</small></p>
+ <p id="sheetInfo" class="n" style="font-size:12px;color:var(--dim);margin:0 0 6px"></p>
+ <p style="margin:0 0 12px"><small>Keep Drift open and on screen — browsers pause location updates in the background.</small></p>
+ <div class="seg" id="dur" role="group" aria-label="Sharing duration"><button data-s="900" aria-pressed="false">15 min</button><button data-s="3600" aria-pressed="true">1 hour</button><button data-s="14400" aria-pressed="false">4 hours</button><button data-s="0" aria-pressed="false">No limit</button></div>
+ <div class="row" style="margin-top:12px"><button class="go" id="startBtn" style="flex:1">Start sharing</button><button class="alt" id="end">End sharing</button></div>
+ <div class="row" style="margin-top:8px"><button class="go" id="copy" style="flex:1">Copy invite link</button><button class="alt" id="nativeShare" hidden>Share…</button></div>
+ <div class="row" style="margin-top:8px"><button class="alt" id="leaveRoom" style="color:var(--danger);flex:1">Leave room</button></div>
+ <p id="msg" role="status" style="margin-top:10px;user-select:all"></p></div>
+<script src="app.js"></script>
+</body></html>

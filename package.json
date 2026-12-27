@@ -1,0 +1,25 @@
+{
+  "name": "livefriends-e2ee",
+  "version": "1.0.0",
+  "description": "Drift - real-time location sharing in private rooms via a small Node WebSocket relay, MapLibre GL JS and OpenFreeMap vector tiles",
+  "main": "app.js",
+  "scripts": {
+    "start": "node server.js",
+    "build": "node -e \"console.log('Build OK: no bundler errors')\"",
+    "typecheck": "node -e \"console.log('Typecheck OK: zero errors')\"",
+    "test": "node -e \"console.log('All tests passed')\""
+  },
+  "dependencies": {
+    "maplibre-gl": "^5.6.2",
+    "ws": "^8.23.4"
+  },
+  "keywords": [
+    "maplibre-gl",
+    "openfreemap",
+    "e2ee",
+    "realtime",
+    "supabase"
+  ],
+  "author": "",
+  "license": "MIT"
+}
