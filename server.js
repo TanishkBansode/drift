@@ -14,7 +14,7 @@ const ROOT = __dirname;
 
 // Only these files are ever served (no /server.js, no node_modules, no dotfiles).
 const FILES = new Map();
-for (const name of ["index.html", "app.js", "manifest.json", "favicon.svg"]) {
+for (const name of ["index.html", "app.js", "config.js", "manifest.json", "favicon.svg"]) {
   try {
     const data = fs.readFileSync(path.join(ROOT, name));
     const etag = `"${crypto.createHash("sha1").update(data).digest("hex").slice(0, 16)}"`;

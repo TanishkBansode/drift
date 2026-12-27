@@ -92,8 +92,9 @@
     clearTimeout(reconnectTimer);
     try { ws?.close(); } catch (_) { }
     gotFirstPeers = false;
+    const relayOverride = (window.DRIFT_RELAY_URL || "").trim();
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
-    const sock = new WebSocket(`${proto}//${location.host}/ws`);
+    const sock = new WebSocket(relayOverride || `${proto}//${location.host}/ws`);
     ws = sock;
     sock.onopen = () => {
       if (ws !== sock) return;
