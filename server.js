@@ -2,23 +2,33 @@
 // between clients who share a room code. No accounts, no database —
 // rooms exist only in memory while people are connected.
 //
+// Locations are end-to-end encrypted by clients (AES-256-GCM, room key
+// from the invite link — see app.js). This relay only ever sees and
+// forwards the opaque ciphertext blob `d`; it has no key and must never
+// parse coordinates out of messages.
+//
 // Run:  node server.js        (PORT env var respected, default 5500)
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const zlib = require("zlib");
 const { WebSocketServer } = require("ws");
 
 const PORT = process.env.PORT || 5500;
 const ROOT = __dirname;
 
 // Only these files are ever served (no /server.js, no node_modules, no dotfiles).
+// Text responses are pre-compressed once at startup (memory-cached), so repeat
+// requests cost no CPU and transfer ~1/3 the bytes (app.js 51 KB -> ~17 KB).
 const FILES = new Map();
 for (const name of ["index.html", "app.js", "config.js", "manifest.json", "favicon.svg"]) {
   try {
     const data = fs.readFileSync(path.join(ROOT, name));
     const etag = `"${crypto.createHash("sha1").update(data).digest("hex").slice(0, 16)}"`;
-    FILES.set("/" + name, { data, etag });
+    const gz = data.length > 1024 ? zlib.gzipSync(data, { level: 9 }) : null;
+    const etagGz = gz ? etag.slice(0, -1) + "-gz\"" : null;
+    FILES.set("/" + name, { data, etag, gz, etagGz });
   } catch (_) { /* optional files may not exist */ }
 }
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml" };
@@ -29,20 +39,30 @@ const server = http.createServer((req, res) => {
   if (urlPath === "/") urlPath = "/index.html";
   const file = FILES.get(urlPath);
   if (!file) { res.writeHead(404); return res.end("Not found"); }
-  if (req.headers["if-none-match"] === file.etag) { res.writeHead(304, { ETag: file.etag, "Cache-Control": "no-cache" }); return res.end(); }
+  const wantsGz = file.gz && /\bgzip\b/.test(req.headers["accept-encoding"] || "");
+  const body = wantsGz ? file.gz : file.data;
+  const etag = wantsGz ? file.etagGz : file.etag;
+  if (req.headers["if-none-match"] === etag) { res.writeHead(304, { ETag: etag, "Cache-Control": "no-cache", Vary: "Accept-Encoding" }); return res.end(); }
   res.writeHead(200, {
     "Content-Type": TYPES[path.extname(urlPath).toLowerCase()] || "application/octet-stream",
     "Cache-Control": "no-cache",
-    ETag: file.etag
+    ETag: etag,
+    Vary: "Accept-Encoding",
+    ...(wantsGz ? { "Content-Encoding": "gzip" } : {})
   });
-  res.end(file.data);
+  res.end(body);
 });
 
-// roomCode -> Map<clientId, {ws,name,sharing,prec,acc,loc:{lat,lng,ts}|null,connected,lastLocAt}>
+// roomCode -> Map<clientId, {ws,name,sharing,locBlob,connected,lastLocAt}>
+// locBlob is the client's last encrypted location (opaque base64url), kept only
+// so a late joiner can be handed the same ciphertext everyone else received.
 const rooms = new Map();
 const MAX_ROOM = 32, LOC_MIN_MS = 250;
 const ID_RE = /^[A-Za-z0-9-]{1,64}$/;
 const ROOM_RE = /^[A-Z0-9-]{2,12}$/;
+// iv(12) + ciphertext + GCM tag(16) of a ~90-byte payload, base64url:
+// ~160 chars. Headroom up to 1024 rejects anything that is not a location blob.
+const BLOB_RE = /^[A-Za-z0-9_-]{40,1024}$/;
 
 function broadcast(room, obj, exceptId) {
   const members = rooms.get(room);
@@ -58,10 +78,10 @@ function send(ws, obj) { if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(o
 function peersList(room) {
   const members = rooms.get(room);
   if (!members) return [];
+  // No coordinates here — only the last opaque encrypted blob, if any.
   return [...members.entries()].map(([id, p]) => ({
     id, name: p.name, sharing: p.sharing, connected: p.connected,
-    prec: p.prec, acc: p.acc,
-    lat: p.loc?.lat ?? null, lng: p.loc?.lng ?? null, ts: p.loc?.ts ?? null
+    loc: p.locBlob ?? null
   }));
 }
 function broadcastPeers(room) { broadcast(room, { type: "peers", peers: peersList(room) }); }
@@ -113,7 +133,7 @@ wss.on("connection", (ws) => {
         return;
       }
       room = code; clientId = id;
-      members.set(id, { ws, name, sharing: false, prec: 0, acc: null, loc: null, connected: true, lastLocAt: 0 });
+      members.set(id, { ws, name, sharing: false, locBlob: null, connected: true, lastLocAt: 0 });
       send(ws, { type: "peers", peers: peersList(room) });
       broadcast(room, { type: "peers", peers: peersList(room) }, id);
       return;
@@ -124,20 +144,20 @@ wss.on("connection", (ws) => {
     if (!peer || peer.ws !== ws) return;
 
     if (msg.type === "loc") {
-      const lat = Number(msg.lat), lng = Number(msg.lng);
-      if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) return;
+      // Encrypted location blob only. Anything carrying plaintext coordinates
+      // (old clients) is dropped — the relay must never see a position.
+      const d = typeof msg.d === "string" ? msg.d : "";
+      if (!BLOB_RE.test(d)) return;
       if (Date.now() - peer.lastLocAt < LOC_MIN_MS) return;
       peer.lastLocAt = Date.now();
-      peer.prec = msg.prec === 1 ? 1 : 0;
-      peer.acc = Number.isFinite(Number(msg.acc)) ? Math.min(10000, Math.max(0, Math.round(Number(msg.acc)))) : null;
       const wasSharing = peer.sharing;
       peer.sharing = true;
-      peer.loc = { lat, lng, ts: Date.now() };
-      broadcast(room, { type: "loc", id: clientId, lat, lng, ts: peer.loc.ts, prec: peer.prec, acc: peer.acc }, clientId);
+      peer.locBlob = d;
+      broadcast(room, { type: "loc", id: clientId, d }, clientId);
       if (!wasSharing) broadcastPeers(room);
     } else if (msg.type === "hide") {
       peer.sharing = false;
-      peer.loc = null;
+      peer.locBlob = null;
       broadcast(room, { type: "hide", id: clientId }, clientId);
       broadcastPeers(room);
     }
@@ -154,6 +174,7 @@ wss.on("connection", (ws) => {
     // distinct from an explicit Hide (which erases the pin).
     peer.connected = false;
     peer.sharing = false;
+    peer.locBlob = null; // don't hand a disconnected peer's last fix to new joiners
     broadcastPeers(room);
     const goneRoom = room, goneId = clientId;
     setTimeout(() => {

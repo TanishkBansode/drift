@@ -5,8 +5,12 @@
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="manifest" href="manifest.json">
 <meta name="description" content="Drift — live location sharing with friends in a private room, on a tilted 3D city map.">
+<link rel="preconnect" href="https://tiles.openfreemap.org">
+<link rel="preconnect" href="https://cdn.jsdelivr.net">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
-<link href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet"><script src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<link href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet"><script defer src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <style>
 :root{--g:rgba(17,23,44,.78);--ink:#eef1ff;--dim:#98a2c6;--line:rgba(255,255,255,.12);--a:#ffb648;--danger:#ff7a9c;--focus:#ffb648;--ease:cubic-bezier(.22,1,.36,1);--shadow-chip:0 10px 28px rgba(2,6,18,.38),0 2px 8px rgba(2,6,18,.22);--shadow-sheet:0 28px 64px rgba(2,6,18,.48),0 6px 20px rgba(2,6,18,.28)}
 [data-m=obsidian]{--g:rgba(14,15,18,.82);--dim:#9aa0ab}
@@ -74,10 +78,10 @@ b.t{font-size:23px;line-height:1.15;letter-spacing:-.025em}small{color:var(--dim
 <button id="who" class="g" hidden aria-expanded="false" aria-controls="list"><span id="whoName" style="margin-left:0;font-weight:700;color:inherit">drift</span><span id="whoCount">not joined</span></button>
 <div id="list" class="g" hidden></div>
 <div id="orbs"><button class="g" id="north" aria-label="Face north">N</button><button class="g" id="tilt" aria-label="Toggle 3D">2D</button><button class="g" id="style" aria-label="Change map style">◐</button><button class="g" id="me" aria-label="Center on me">◎</button></div>
-<div id="ask" class="g"><b class="t">Find your people</b><p id="why" style="margin:8px 0 2px">Join a room with a code from a friend, or create your own. Your location is only shared with people in that room, and only while sharing is on.</p>
+<div id="ask" class="g"><b class="t">Find your people</b><p id="why" style="margin:8px 0 2px">Join a room with a code from a friend, or create your own. Your location is encrypted on your device with a room key from the invite link — our server only relays scrambled positions and can never read them. It's only shared with people in that room, and only while sharing is on.</p>
 <div class="stack">
 <label>Your name<input id="yourName" class="field" maxlength="40" placeholder="e.g. Tanish" autocomplete="off"></label>
-<label>Room code<div class="row" style="margin-top:6px;justify-content:flex-start"><input id="roomCode" class="field" maxlength="80" placeholder="Enter code or paste an invite link" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" style="flex:1;text-transform:uppercase"><button class="alt" id="newRoom" type="button">New room</button></div></label>
+<label>Room code<div class="row" style="margin-top:6px;justify-content:flex-start"><input id="roomCode" class="field" maxlength="300" placeholder="Enter code or paste an invite link" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" style="flex:1;text-transform:uppercase"><button class="alt" id="newRoom" type="button">New room</button></div></label>
 </div>
 <div class="row"><button class="go" id="allow" style="flex:1">Use my location</button><button class="alt" id="demo">View only</button></div></div>
 <div id="dock" class="g" hidden>
@@ -88,7 +92,7 @@ b.t{font-size:23px;line-height:1.15;letter-spacing:-.025em}small{color:var(--dim
  <div class="row"><div class="seg" id="seg" role="group" aria-label="Location precision"><button aria-pressed="true">Exact</button><button aria-pressed="false">Fuzzy</button><button aria-pressed="false">Hidden</button></div><button class="go n" id="share">Share</button></div>
 </div>
 <div id="sheet" class="g" hidden><div class="row"><b class="t">Share your location</b><button id="shut" class="alt" aria-label="Close">✕</button></div>
- <p style="margin:6px 0 4px"><small id="sheetRoom">Sharing stops by itself when time runs out, and only people in this room can see you.</small></p>
+ <p style="margin:6px 0 4px"><small id="sheetRoom">End-to-end encrypted — the server only relays scrambled locations and can't read them. Sharing stops by itself when time runs out.</small></p>
  <p id="sheetInfo" class="n" style="font-size:12px;color:var(--dim);margin:0 0 6px"></p>
  <p style="margin:0 0 12px"><small>Keep Drift open and on screen — browsers pause location updates in the background.</small></p>
  <div class="seg" id="dur" role="group" aria-label="Sharing duration"><button data-s="900" aria-pressed="false">15 min</button><button data-s="3600" aria-pressed="true">1 hour</button><button data-s="14400" aria-pressed="false">4 hours</button><button data-s="0" aria-pressed="false">No limit</button></div>
@@ -96,6 +100,6 @@ b.t{font-size:23px;line-height:1.15;letter-spacing:-.025em}small{color:var(--dim
  <div class="row" style="margin-top:8px"><button class="go" id="copy" style="flex:1">Copy invite link</button><button class="alt" id="nativeShare" hidden>Share…</button></div>
  <div class="row" style="margin-top:8px"><button class="alt" id="leaveRoom" style="color:var(--danger);flex:1">Leave room</button></div>
  <p id="msg" role="status" style="margin-top:10px;user-select:all"></p></div>
-<script src="config.js"></script>
-<script src="app.js"></script>
+<script defer src="config.js"></script>
+<script defer src="app.js"></script>
 </body></html>

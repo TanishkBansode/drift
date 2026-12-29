@@ -64,9 +64,69 @@
     const raw = (m ? m[1] : v).trim().toUpperCase().replace(/\s+/g, "");
     return /^[A-Z0-9-]{2,12}$/.test(raw) ? raw : "";
   }
+
+  // ----- end-to-end encryption -----
+  // The room code alone is NOT the key: it is sent to the relay for routing,
+  // so the relay knows it. The encryption secret is 32 random bytes that only
+  // ever travel in the invite link's URL fragment (#k=…, never sent to any
+  // server) and in this device's localStorage. Locations are AES-256-GCM
+  // encrypted with an HKDF key derived from that secret, so the relay only
+  // ever forwards ciphertext blobs (`d`) it cannot read, store-peek, or forge.
+  let roomSecretB64 = "", roomSecretCode = "", roomCryptoKey = null, roomEpoch = 0;
+  const _enc = new TextEncoder(), _dec = new TextDecoder();
+  function b64urlEncode(bytes) {
+    let s = ""; bytes.forEach(b => { s += String.fromCharCode(b); });
+    return btoa(s).replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
+  }
+  function b64urlDecode(str) {
+    let s = String(str).replaceAll("-", "+").replaceAll("_", "/");
+    while (s.length % 4) s += "=";
+    const bin = atob(s), out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function secretIsValid(s) { try { return !!s && b64urlDecode(s).length === 32; } catch (_) { return false; } }
+  function genRoomSecretB64() { return b64urlEncode(crypto.getRandomValues(new Uint8Array(32))); }
+  // Accepts a bare code, a pasted invite link, or our own #room=…&k=… fragment.
+  function parseInvite(value) {
+    const code = parseRoomInput(value);
+    const m = String(value || "").match(/(?:^|[?&#])k=([A-Za-z0-9_-]{20,80})/);
+    return { code, secret: m && secretIsValid(m[1]) ? m[1] : null };
+  }
+  async function deriveRoomKey(secretB64, code) {
+    const base = await crypto.subtle.importKey("raw", b64urlDecode(secretB64), { name: "HKDF" }, false, ["deriveKey"]);
+    return crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt: new Uint8Array(32), info: _enc.encode("drift-room-loc-v1:" + code) },
+      base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  }
+  // Wire blob: base64url( iv(12) || AES-GCM(payload) ), AAD binds it to the sender.
+  async function encryptLocBlob(payload, fromId, key) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: _enc.encode("drift-loc-v1:" + fromId) }, key, _enc.encode(JSON.stringify(payload)));
+    const out = new Uint8Array(12 + ct.byteLength);
+    out.set(iv); out.set(new Uint8Array(ct), 12);
+    return b64urlEncode(out);
+  }
+  async function decryptLocBlob(blob, fromId, key) {
+    const raw = b64urlDecode(blob);
+    if (raw.length < 12 + 16 + 2) throw new Error("short blob");
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.slice(0, 12), additionalData: _enc.encode("drift-loc-v1:" + fromId) }, key, raw.slice(12));
+    return JSON.parse(_dec.decode(pt));
+  }
+  function ingestDecrypted(p, m) {
+    if (!m || !Number.isFinite(m.lat) || !Number.isFinite(m.lng) || m.lat < -90 || m.lat > 90 || m.lng < -180 || m.lng > 180) return;
+    // Drop stale/replayed fixes: a relayed older ciphertext must not move a pin backwards.
+    if (p.updatedAt && Number.isFinite(m.ts) && m.ts < p.updatedAt) return;
+    ingest(p, m.lat, m.lng, Number.isFinite(m.ts) ? m.ts : Date.now(), m.prec === 1 ? 1 : 0, Number.isFinite(m.acc) ? Math.min(10000, Math.max(0, m.acc)) : null);
+  }
   {
-    const fromHash = parseRoomInput(location.hash);
-    roomCode = fromHash || (localStorage.getItem("drift:room") || "");
+    const hashInvite = parseInvite(location.hash);
+    const storedCode = localStorage.getItem("drift:room") || "";
+    const storedSecret = localStorage.getItem("drift:roomkey") || "";
+    roomCode = hashInvite.code || storedCode;
+    let initSecret = hashInvite.secret;
+    if (!initSecret && storedCode && storedCode === roomCode && secretIsValid(storedSecret)) initSecret = storedSecret;
+    if (initSecret) { roomSecretB64 = initSecret; roomSecretCode = roomCode; }
     $("yourName").value = myName;
     $("roomCode").value = roomCode;
   }
@@ -79,6 +139,7 @@
   let shareDeadline = 0; // ms epoch, Infinity = no limit, 0 = no session
   let warned300 = false, warned60 = false;
   let wakeLock = null, gotFirstPeers = false, pendingShareSend = false;
+  let locEncryptChain = Promise.resolve(); // serializes encryption so fixes stay in order
   let wid = null, lastCoords = null, meHasFix = false, lastGeoErrorToast = 0, lastSent = null;
   let sel = null, follow = false, meet = null, hits = [], k = 0;
   let viewVer = 0, dirty = true, mapMoving = false, lastDraw = 0, lastFollowKey = "";
@@ -107,7 +168,15 @@
       let msg;
       try { msg = JSON.parse(e.data); } catch { return; }
       if (msg.type === "peers") onPeers(msg.peers || []);
-      else if (msg.type === "loc") { const p = peers.get(msg.id); if (p) ingest(p, msg.lat, msg.lng, msg.ts, msg.prec, msg.acc); }
+      else if (msg.type === "loc") {
+        // Ciphertext only — plaintext coordinates are never accepted from the relay.
+        if (typeof msg.d !== "string" || !roomCryptoKey) return;
+        const p = peers.get(msg.id); if (!p) return;
+        const ep = roomEpoch, key = roomCryptoKey, fromId = msg.id;
+        decryptLocBlob(msg.d, fromId, key)
+          .then(m => { if (ep === roomEpoch && peers.get(fromId) === p) ingestDecrypted(p, m); })
+          .catch(() => { }); // wrong key / tampered blob: drop silently
+      }
       else if (msg.type === "hide") { const p = peers.get(msg.id); if (p) { p.live = false; p.gone = false; afterPeersChanged(); } }
       else if (msg.type === "error") showToast(msg.message || "Server error", true);
     };
@@ -145,7 +214,13 @@
       if (entry.connected === false) { p.gone = true; p.live = false; }
       else {
         p.gone = false;
-        if (entry.sharing && entry.lat != null && entry.lng != null) ingest(p, entry.lat, entry.lng, entry.ts, entry.prec, entry.acc);
+        if (entry.sharing && entry.loc) {
+          // Snapshot carries the peer's last ciphertext; decrypt locally.
+          const ep = roomEpoch, key = roomCryptoKey, fromId = entry.id;
+          if (key) decryptLocBlob(entry.loc, fromId, key)
+            .then(m => { if (ep === roomEpoch && peers.get(fromId) === p) ingestDecrypted(p, m); })
+            .catch(() => { });
+        }
         else p.live = false;
       }
       if (isNew && entered && wasFirstSnapshotDone) showToast(`${p.n} joined the room`);
@@ -635,7 +710,7 @@
   if (window.maplibregl) {
     map = new maplibregl.Map({
       container: "map", style: style(), center: A, zoom: 11, pitch: 45, maxPitch: 72, attributionControl: false,
-      pixelRatio: Math.min(devicePixelRatio || 1, 2), fadeDuration: 0, refreshExpiredTiles: false, maxTileCacheZoomLevels: 3
+      pixelRatio: Math.min(devicePixelRatio || 1, 2), fadeDuration: 0, refreshExpiredTiles: false, maxTileCacheZoomLevels: 5
     });
     map.addControl(new maplibregl.AttributionControl({ compact: true }), "top-left");
     let bldVis = null;
@@ -665,7 +740,10 @@
   // ----- self location + sharing -----
   function flyToMe() {
     if (!meHasFix || !map) return;
-    map.flyTo({ center: ll(me.x, me.y), zoom: 16, pitch: 58, bearing: -20, duration: calm ? 0 : 2800 });
+    // Short easeTo, not flyTo: a long fly curve makes MapLibre fetch tiles at
+    // every intermediate zoom/center, which is most of the "textures load
+    // slowly" feel on first fix. 1s still animates without the tile churn.
+    map.easeTo({ center: ll(me.x, me.y), zoom: 16, pitch: 58, bearing: -20, duration: calm ? 0 : 1000 });
   }
   function updateMe(coords) {
     const firstFix = !meHasFix;
@@ -699,7 +777,19 @@
       if (d < 12 && !(dt >= 8000 && d >= 3) && dt < 30000) return; // moved ≥12m, or ≥3m after 8s, else 30s heartbeat
     }
     lastSent = { x: (lng - A[0]) * kx(), y: (A[1] - lat) * 110540, t: now };
-    sendWS({ type: "loc", lat: Math.round(lat * 1e6) / 1e6, lng: Math.round(lng * 1e6) / 1e6, prec, acc: Number.isFinite(coords.accuracy) ? Math.round(coords.accuracy) : null });
+    // Encrypt first — plaintext coordinates never leave this device. The
+    // throttle baseline above moves synchronously; encryption is queued so
+    // rapid fixes can't overtake each other on the wire.
+    const payload = {
+      lat: Math.round(lat * 1e6) / 1e6, lng: Math.round(lng * 1e6) / 1e6, prec,
+      acc: Number.isFinite(coords.accuracy) ? Math.round(coords.accuracy) : null, ts: now
+    };
+    const ep = roomEpoch, key = roomCryptoKey;
+    locEncryptChain = locEncryptChain.then(async () => {
+      if (ep !== roomEpoch || !key || !sharing) return; // room left / sharing stopped mid-queue
+      try { sendWS({ type: "loc", d: await encryptLocBlob(payload, clientId, key) }); }
+      catch (_) { showToast("Could not encrypt your location — sharing is paused.", true); }
+    });
   }
   function sendNow() {
     if (lastCoords) sendLoc(lastCoords, true);
@@ -814,19 +904,38 @@
   function enterApp() {
     entered = true;
     $("ask").hidden = true; $("dock").hidden = false;
-    $("sheetRoom").textContent = `Room ${roomCode} · Sharing stops by itself when time runs out, and only people in this room can see you.`;
+    $("sheetRoom").textContent = `Room ${roomCode} · End-to-end encrypted — the server only relays scrambled locations and can't read them. Sharing stops by itself when time runs out.`;
     updateWho(); updateSheetInfo();
     if (meHasFix) flyToMe();
   }
-  function joinRoom(share) {
+  async function joinRoom(share) {
     myName = $("yourName").value.trim();
-    roomCode = parseRoomInput($("roomCode").value);
+    const parsed = parseInvite($("roomCode").value);
+    roomCode = parsed.code;
     if (!myName) { $("why").textContent = "Add your name so friends can recognise you."; $("yourName").focus(); return false; }
     if (!roomCode) { $("why").textContent = "Add a room code — or tap “New room” to create one and share its invite link."; $("roomCode").focus(); return false; }
+    // Room secret resolution: invite link > secret saved for this room >
+    // in-memory secret for this room > freshly generated (creator sharing).
+    // View-only joins never generate one — without the link's key they could
+    // not decrypt anything, so they fail closed with an explanation instead.
+    let secret = parsed.secret
+      || (roomSecretB64 && roomSecretCode === roomCode ? roomSecretB64 : "");
+    if (!secret) {
+      const storedSecret = localStorage.getItem("drift:roomkey") || "";
+      if ((localStorage.getItem("drift:room") || "") === roomCode && secretIsValid(storedSecret)) secret = storedSecret;
+    }
+    if (!secret && share) secret = genRoomSecretB64();
+    if (!secret) { $("why").textContent = "Paste the full invite link — its room key is what encrypts locations end-to-end. Typing only the code can't decrypt them."; $("roomCode").focus(); return false; }
+    if (!crypto.subtle) { $("why").textContent = "Encryption needs a secure (https or localhost) page — your location was not shared."; return false; }
+    let key;
+    try { key = await deriveRoomKey(secret, roomCode); }
+    catch (_) { $("why").textContent = "Couldn't set up encryption on this device — your location was not shared."; return false; }
+    roomSecretB64 = secret; roomSecretCode = roomCode; roomCryptoKey = key; roomEpoch++;
     localStorage.setItem("drift:name", myName);
     localStorage.setItem("drift:room", roomCode);
+    localStorage.setItem("drift:roomkey", secret);
     $("roomCode").value = roomCode;
-    try { history.replaceState(null, "", `#room=${roomCode}`); } catch (_) { }
+    try { history.replaceState(null, "", `#room=${roomCode}&k=${secret}`); } catch (_) { }
     connectWS();
     enterApp();
     if (share) {
@@ -932,10 +1041,10 @@
   };
   $("me").onclick = () => {
     follow = false; $("follow").textContent = "Follow";
-    if (meHasFix) map?.flyTo({ center: ll(me.x, me.y), zoom: 16 });
+    if (meHasFix) map?.easeTo({ center: ll(me.x, me.y), zoom: 16, duration: calm ? 0 : 1000 });
     else if (entered && navigator.geolocation) {
       showToast("Locating you…");
-      navigator.geolocation.getCurrentPosition(p => { updateMe(p.coords); map?.flyTo({ center: ll(me.x, me.y), zoom: 16 }); },
+      navigator.geolocation.getCurrentPosition(p => { updateMe(p.coords); map?.easeTo({ center: ll(me.x, me.y), zoom: 16, duration: calm ? 0 : 1000 }); },
         err => showToast("Could not locate you: " + err.message, true), { enableHighAccuracy: true, timeout: 8000 });
     } else showToast("Join a room first, then locate yourself.");
   };
@@ -974,14 +1083,14 @@
   };
   $("end").onclick = () => { stopSharing(false); $("msg").textContent = "Sharing ended. Tap \"Start sharing\" to share again."; showToast("Location sharing stopped."); };
   $("copy").onclick = async () => {
-    const invite = `${location.origin}${location.pathname}#room=${roomCode}`;
+    const invite = `${location.origin}${location.pathname}#room=${roomCode}${roomSecretB64 ? `&k=${roomSecretB64}` : ""}`;
     await copyToClipboard(invite);
     $("msg").textContent = invite;
     showToast("Invite link copied!");
   };
   if (navigator.share) $("nativeShare").hidden = false;
   $("nativeShare").onclick = async () => {
-    const invite = `${location.origin}${location.pathname}#room=${roomCode}`;
+    const invite = `${location.origin}${location.pathname}#room=${roomCode}${roomSecretB64 ? `&k=${roomSecretB64}` : ""}`;
     try { await navigator.share({ title: "Join my Drift room", url: invite }); }
     catch (_) { /* user dismissed the sheet */ }
   };
@@ -991,6 +1100,9 @@
     entered = false; sharing = false; shareDeadline = 0;
     localStorage.removeItem("drift:name");
     localStorage.removeItem("drift:room");
+    localStorage.removeItem("drift:roomkey");
+    roomSecretB64 = ""; roomSecretCode = ""; roomCryptoKey = null; roomEpoch++;
+    locEncryptChain = Promise.resolve();
     try { history.replaceState(null, "", location.pathname); } catch (_) { }
     clearTimeout(reconnectTimer);
     try { ws?.close(); } catch (_) { }
