@@ -12,14 +12,15 @@
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
 <link href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet"><script defer src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <style>
-:root{--g:rgba(17,23,44,.78);--ink:#eef1ff;--dim:#98a2c6;--line:rgba(255,255,255,.12);--a:#ffb648;--danger:#ff7a9c;--focus:#ffb648;--ease:cubic-bezier(.22,1,.36,1);--shadow-chip:0 10px 28px rgba(2,6,18,.38),0 2px 8px rgba(2,6,18,.22);--shadow-sheet:0 28px 64px rgba(2,6,18,.48),0 6px 20px rgba(2,6,18,.28)}
+:root{--g:rgba(17,23,44,.78);--ink:#eef1ff;--dim:#98a2c6;--line:rgba(255,255,255,.12);--a:#ffb648;--ok:#5ee6b0;--danger:#ff7a9c;--focus:#ffb648;--ease:cubic-bezier(.22,1,.36,1);--shadow-chip:0 10px 28px rgba(2,6,18,.38),0 2px 8px rgba(2,6,18,.22);--shadow-sheet:0 28px 64px rgba(2,6,18,.48),0 6px 20px rgba(2,6,18,.28)}
 [data-m=obsidian]{--g:rgba(14,15,18,.82);--dim:#9aa0ab}
-[data-m=daylight]{--g:rgba(255,255,255,.84);--ink:#14182b;--dim:#4b5266;--line:rgba(20,24,43,.18);--focus:#b45309;--shadow-chip:0 10px 28px rgba(20,24,43,.16),0 2px 8px rgba(20,24,43,.10);--shadow-sheet:0 28px 64px rgba(20,24,43,.20),0 6px 20px rgba(20,24,43,.12)}
+[data-m=daylight]{--g:rgba(255,255,255,.84);--ink:#14182b;--dim:#4b5266;--line:rgba(20,24,43,.18);--ok:#047857;--danger:#be123c;--focus:#b45309;--shadow-chip:0 10px 28px rgba(20,24,43,.16),0 2px 8px rgba(20,24,43,.10);--shadow-sheet:0 28px 64px rgba(20,24,43,.20),0 6px 20px rgba(20,24,43,.12)}
 *{box-sizing:border-box;margin:0;padding:0}html,body{height:100%;height:100dvh;overflow:hidden;font-family:'Space Grotesk',system-ui,sans-serif;color:var(--ink);overscroll-behavior:none;line-height:1.45}
 #map,#c{position:fixed;inset:0;width:100%;height:100%}#c{pointer-events:none;touch-action:none}.maplibregl-ctrl-attrib{font-size:9px}.maplibregl-ctrl-top-left{top:calc(64px + env(safe-area-inset-top,0px))}
 button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}button:focus-visible,input:focus-visible{outline:none;box-shadow:0 0 0 2px var(--g),0 0 0 4.5px var(--focus)}
-button{transition:transform .12s ease,background .15s ease,border-color .18s ease}
-button:active{transform:scale(.96)}
+button{transition:transform .12s ease,background .15s ease,border-color .18s ease,color .15s ease}
+button:active{transform:scale(.97)}
+button:disabled{opacity:.45;cursor:not-allowed;transform:none}
 .g{background:var(--g);border:1px solid var(--line);backdrop-filter:blur(18px) saturate(1.45);-webkit-backdrop-filter:blur(18px) saturate(1.45);box-shadow:var(--shadow-chip),inset 0 1px 0 rgba(255,255,255,.07)}
 [data-m=daylight] .g{box-shadow:var(--shadow-chip),inset 0 1px 0 rgba(255,255,255,.65)}
 #who{position:fixed;left:max(14px,env(safe-area-inset-left,0px));top:calc(14px + env(safe-area-inset-top,0px));border-radius:999px;padding:10px 16px;font-weight:700;min-height:44px}
@@ -30,7 +31,10 @@ button:active{transform:scale(.96)}
 [data-m=daylight] #dock,[data-m=daylight] #sheet,[data-m=daylight] #ask,[data-m=daylight] #list{box-shadow:var(--shadow-sheet),inset 0 1px 0 rgba(255,255,255,.65)}
 #dock{bottom:calc(10px + env(safe-area-inset-bottom,0px))}
 #list{top:calc(68px + env(safe-area-inset-top,0px));max-height:min(64dvh,540px);overflow-y:auto;overscroll-behavior:contain}
-#ask,#sheet{bottom:calc(10px + env(safe-area-inset-bottom,0px));z-index:3;max-height:calc(100dvh - 76px - env(safe-area-inset-top,0px));overflow-y:auto;overscroll-behavior:contain}
+#sheet,#ask{bottom:calc(10px + env(safe-area-inset-bottom,0px));z-index:3;max-height:calc(100dvh - 76px - env(safe-area-inset-top,0px));overflow-y:auto;overscroll-behavior:contain}
+#sheet{padding:18px 16px 14px}
+#scrim{position:fixed;inset:0;z-index:2;background:rgba(4,8,20,.42);backdrop-filter:blur(2px);-webkit-backdrop-filter:blur(2px)}
+[data-m=daylight] #scrim{background:rgba(20,24,43,.28)}
 #ask{bottom:calc(10px + env(safe-area-inset-bottom,0px) + var(--kb,0px))}
 [hidden]{display:none!important}
 .row{display:flex;gap:8px;align-items:center;justify-content:space-between}
@@ -43,14 +47,55 @@ b.t{font-size:23px;line-height:1.15;letter-spacing:-.025em}small{color:var(--dim
 .go{background:var(--a);color:#1b1204;border-radius:22px;padding:12px 16px;font-weight:700;min-height:48px}
 .alt{background:var(--line);border-radius:22px;padding:12px 16px;min-height:48px}
 .go:hover{filter:brightness(1.06)}
-#x,#shut{width:48px;height:48px;padding:0;display:grid;place-items:center;flex:none}
+#x,#shut{width:44px;height:44px;padding:0;display:grid;place-items:center;flex:none}
+#shut{border-radius:50%;font-size:16px;color:var(--dim)}
+#shut:hover{color:var(--ink);background:var(--line)}
 #share{min-width:88px;text-align:center}
 #why{color:var(--dim);font-size:15px;line-height:1.55}
 #stats{color:var(--dim);font-size:14px}
 #list button{display:flex;width:100%;justify-content:space-between;padding:11px 10px;border-radius:16px}
 #list button:active{background:var(--line)}
-#msg{word-break:break-all;font-family:'JetBrains Mono',monospace;font-size:12px;color:var(--dim);min-height:1.35em}
+#msg{word-break:break-all;font-family:'JetBrains Mono',monospace;font-size:11px;line-height:1.5;color:var(--dim);background:rgba(0,0,0,.18);border:1px solid var(--line);border-radius:12px;padding:8px 10px;margin-top:8px;max-height:70px;overflow-y:auto;user-select:all}
+[data-m=daylight] #msg{background:rgba(20,24,43,.05)}
+#msg:empty{display:none}
 #roomCode{font-family:'JetBrains Mono',monospace;letter-spacing:.08em}
+.sheet-heading{min-width:0}
+.sheet-sub{display:flex;align-items:center;gap:5px;margin-top:4px;font-size:12.5px;color:var(--dim);min-width:0}
+.sheet-sub svg{flex:none;opacity:.8}
+.sheet-sub span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#sheetRoom{font-weight:600;color:var(--ink);letter-spacing:.05em}
+.status{margin-top:14px;padding:12px 14px;border-radius:18px;background:rgba(255,255,255,.045);border:1px solid var(--line);display:grid;gap:9px}
+[data-m=daylight] .status{background:rgba(20,24,43,.035)}
+.status-main{display:flex;gap:10px;align-items:flex-start}
+.status-dot{flex:none;width:9px;height:9px;margin-top:5px;border-radius:50%;background:var(--dim);box-shadow:0 0 0 4px rgba(152,162,198,.14)}
+.status[data-state=live] .status-dot{background:var(--ok);box-shadow:0 0 0 4px color-mix(in srgb,var(--ok) 18%,transparent)}
+.status[data-state=paused] .status-dot{background:var(--a);box-shadow:0 0 0 4px rgba(255,182,72,.16)}
+.status-copy{flex:1;min-width:0}
+.status-line{display:flex;align-items:center;justify-content:space-between;gap:8px}
+#statusTitle{font-size:15px;font-weight:700;letter-spacing:-.01em}
+.badge{flex:none;font-size:10.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;padding:3px 8px;border-radius:999px;background:rgba(255,255,255,.09);color:var(--dim)}
+.badge[data-prec="0"]{background:color-mix(in srgb,var(--ok) 14%,transparent);color:var(--ok)}
+.badge[data-prec="1"]{background:rgba(111,211,255,.14);color:#6fd3ff}
+[data-m=daylight] .badge[data-prec="1"]{color:#0369a1}
+.badge[data-prec="2"]{background:rgba(255,255,255,.07);color:var(--dim)}
+[data-m=daylight] .badge[data-prec="2"]{background:rgba(20,24,43,.07)}
+.status-meta{margin-top:2px;font-size:12.5px;color:var(--dim);line-height:1.4}
+.status-people{font-size:12px;color:var(--dim);border-top:1px solid var(--line);padding-top:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.section-label{font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--dim);margin:16px 2px 8px}
+.sheet-actions{display:flex;gap:8px;margin-top:12px}
+.sheet-actions button{flex:1;min-height:48px}
+#end{background:color-mix(in srgb,var(--danger) 12%,transparent);border:1px solid color-mix(in srgb,var(--danger) 34%,transparent);color:var(--danger);border-radius:22px;padding:12px 16px;font-weight:600}
+#end:hover{background:color-mix(in srgb,var(--danger) 18%,transparent)}
+.hint{margin:9px 2px 0;font-size:12px;line-height:1.45;color:var(--dim)}
+.sheet-divider{height:1px;background:var(--line);margin:16px 0 14px}
+.sheet-divider + .section-label{margin-top:0}
+.invite-row{display:flex;gap:8px}
+.invite-row button{flex:1;display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:46px;padding:10px 12px;font-size:13.5px;font-weight:600;border-radius:16px;background:rgba(255,255,255,.07);border:1px solid var(--line)}
+.invite-row button:hover{background:rgba(255,255,255,.12)}
+[data-m=daylight] .invite-row button{background:rgba(20,24,43,.045)}
+[data-m=daylight] .invite-row button:hover{background:rgba(20,24,43,.09)}
+#leaveRoom{width:100%;min-height:44px;border-radius:14px;font-size:13.5px;font-weight:600;color:var(--danger);display:flex;align-items:center;justify-content:center;gap:7px}
+#leaveRoom:hover{background:color-mix(in srgb,var(--danger) 10%,transparent)}
 .field{width:100%;background:rgba(8,14,27,.55);border:1px solid var(--line);border-radius:14px;padding:12px 14px;color:var(--ink);font:inherit;font-size:16px;transition:border-color .18s ease}
 .field:focus{border-color:color-mix(in srgb,var(--a) 60%,transparent)}
 [data-m=daylight] .field{background:rgba(255,255,255,.88);border-color:rgba(20,24,43,.22)}
@@ -65,6 +110,10 @@ b.t{font-size:23px;line-height:1.15;letter-spacing:-.025em}small{color:var(--dim
 [data-m=daylight] .toast-error{border-color:#d92d20;color:#b42318}
 @media (prefers-reduced-motion:no-preference){
  #dock:not([hidden]),#sheet:not([hidden]),#ask:not([hidden]),#card:not([hidden]),#list:not([hidden]){animation:rise .24s var(--ease)}
+ #scrim:not([hidden]){animation:fadein .2s ease}
+ @keyframes fadein{from{opacity:0}}
+ .status[data-state=live] .status-dot{animation:pulse-dot 2.2s ease-in-out infinite}
+ @keyframes pulse-dot{50%{box-shadow:0 0 0 7px color-mix(in srgb,var(--ok) 6%,transparent)}}
  #orbs button{animation:rise .3s var(--ease) backwards}
  #orbs button:nth-child(2){animation-delay:.03s}#orbs button:nth-child(3){animation-delay:.06s}#orbs button:nth-child(4){animation-delay:.09s}
  @keyframes rise{from{opacity:0;transform:translateY(14px) scale(.985)}}
@@ -91,15 +140,48 @@ b.t{font-size:23px;line-height:1.15;letter-spacing:-.025em}small{color:var(--dim
   <a id="directions" class="alt" href="#" target="_blank" rel="noopener" hidden style="display:block;text-align:center;text-decoration:none;margin-bottom:12px">Directions</a></div>
  <div class="row"><div class="seg" id="seg" role="group" aria-label="Location precision"><button aria-pressed="true">Exact</button><button aria-pressed="false">Fuzzy</button><button aria-pressed="false">Hidden</button></div><button class="go n" id="share">Share</button></div>
 </div>
-<div id="sheet" class="g" hidden><div class="row"><b class="t">Share your location</b><button id="shut" class="alt" aria-label="Close">✕</button></div>
- <p style="margin:6px 0 4px"><small id="sheetRoom">End-to-end encrypted — the server only relays scrambled locations and can't read them. Sharing stops by itself when time runs out.</small></p>
- <p id="sheetInfo" class="n" style="font-size:12px;color:var(--dim);margin:0 0 6px"></p>
- <p style="margin:0 0 12px"><small>Keep Drift open and on screen — browsers pause location updates in the background.</small></p>
+<div id="scrim" hidden></div>
+<div id="sheet" class="g" hidden role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
+ <div class="row sheet-top">
+  <div class="sheet-heading">
+   <b class="t" id="sheetTitle">Share your location</b>
+   <div class="sheet-sub"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>Room <b id="sheetRoom" class="n"></b> · End-to-end encrypted</span></div>
+  </div>
+  <button id="shut" aria-label="Close">✕</button>
+ </div>
+
+ <div id="shareStatus" class="status" data-state="off">
+  <div class="status-main">
+   <span class="status-dot" aria-hidden="true"></span>
+   <div class="status-copy">
+    <div class="status-line"><b id="statusTitle">Not sharing</b><span id="statusBadge" class="badge" data-prec="2">Hidden</span></div>
+    <div id="sheetInfo" class="status-meta">Only you can see your location</div>
+   </div>
+  </div>
+  <div id="sheetPeople" class="status-people"></div>
+ </div>
+
+ <div class="section-label">Share for</div>
  <div class="seg" id="dur" role="group" aria-label="Sharing duration"><button data-s="900" aria-pressed="false">15 min</button><button data-s="3600" aria-pressed="true">1 hour</button><button data-s="14400" aria-pressed="false">4 hours</button><button data-s="0" aria-pressed="false">No limit</button></div>
- <div class="row" style="margin-top:12px"><button class="go" id="startBtn" style="flex:1">Start sharing</button><button class="alt" id="end">End sharing</button></div>
- <div class="row" style="margin-top:8px"><button class="go" id="copy" style="flex:1">Copy invite link</button><button class="alt" id="nativeShare" hidden>Share…</button></div>
- <div class="row" style="margin-top:8px"><button class="alt" id="leaveRoom" style="color:var(--danger);flex:1">Leave room</button></div>
- <p id="msg" role="status" style="margin-top:10px;user-select:all"></p></div>
+
+ <div class="sheet-actions">
+  <button class="go" id="startBtn">Start sharing</button>
+  <button id="end" hidden>Stop sharing</button>
+ </div>
+ <p class="hint">Keep Drift open and on screen — browsers pause location updates in the background.</p>
+
+ <div class="sheet-divider"></div>
+ <div class="section-label">Invite friends</div>
+ <div class="invite-row">
+  <button id="copy"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg><span id="copyLabel">Copy invite link</span></button>
+  <button id="nativeShare" hidden><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 8 5-5 5 5"/><path d="M5 13v6a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-6"/></svg>Share…</button>
+ </div>
+ <p class="hint">Only people with this link can see your location. The server only relays scrambled data.</p>
+ <p id="msg" role="status"></p>
+
+ <div class="sheet-divider"></div>
+ <button id="leaveRoom">Leave room</button>
+</div>
 <script defer src="config.js"></script>
 <script defer src="app.js"></script>
 </body></html>

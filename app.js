@@ -872,6 +872,7 @@
       else if (left <= 60 && !warned60) { warned60 = true; showToast("Sharing ends in 1 minute."); }
     }
     clock();
+    if (!$("sheet").hidden) updateSheetInfo();
   }
   setInterval(tickClock, 1000);
 
@@ -887,24 +888,50 @@
     if ($("whoCount").textContent !== countText) $("whoCount").textContent = countText;
     document.title = `Drift (${liveCount} live)`;
   }
-  let lastSheetInfo = "";
+  function sheetDeadlineText() {
+    if (shareDeadline === Infinity) return "No time limit";
+    left = Math.max(0, Math.ceil((shareDeadline - Date.now()) / 1000));
+    const ends = new Date(shareDeadline).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    return `Ends ${ends} · ${fmtLeft(left)} left`;
+  }
+  let lastSheetKey = "";
   function updateSheetInfo() {
     if (!entered) return;
-    const names = [...peers.values()].map(p => p.dn || p.n);
-    const viewers = names.length ? `In room: ${names.join(", ")}` : "Only you in this room so far";
-    const precText = prec === 2 ? "Paused (hidden)" : prec === 1 ? "Fuzzy (±400 m zone)" : "Exact";
-    let ends = "Not sharing";
-    if (shareDeadline === Infinity) ends = "No time limit";
-    else if (shareDeadline) ends = `Ends ${new Date(shareDeadline).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
-    const acc = meHasFix && Number.isFinite(me.acc) ? ` · GPS ±${Math.round(me.acc)} m` : "";
-    const txt = `${viewers} · ${precText} · ${ends}${acc}`;
-    if (txt !== lastSheetInfo) { lastSheetInfo = txt; $("sheetInfo").textContent = txt; }
-    $("startBtn").disabled = sharing;
+    const names = [...peers.values()].map(p => p.dn || p.n).sort((a, b) => a.localeCompare(b));
+    const precText = prec === 2 ? "Hidden" : prec === 1 ? "Fuzzy" : "Exact";
+    const state = sharing ? "live" : shareDeadline ? "paused" : "off";
+    const title = sharing ? "Sharing live" : shareDeadline ? "Sharing paused" : "Not sharing";
+    let meta;
+    if (sharing) {
+      meta = `${sheetDeadlineText()}${prec === 1 ? " · ~400 m zone" : ""}${meHasFix && Number.isFinite(me.acc) ? ` · GPS ±${Math.round(me.acc)} m` : ""}`;
+    } else if (shareDeadline) {
+      meta = `Timer keeps running · ${sheetDeadlineText()}`;
+    } else {
+      meta = "Only you can see your location";
+    }
+    const people = names.length ? `${names.length} in room · ${names.join(", ")}` : "Only you in this room so far";
+    const key = [state, title, precText, meta, people].join("|");
+    if (key === lastSheetKey) return;
+    lastSheetKey = key;
+    $("shareStatus").dataset.state = state;
+    $("statusTitle").textContent = title;
+    const badge = $("statusBadge");
+    badge.textContent = precText;
+    badge.dataset.prec = String(prec);
+    $("sheetInfo").textContent = meta;
+    const elPeople = $("sheetPeople");
+    elPeople.textContent = people;
+    elPeople.title = people;
+    const activeSession = sharing || !!shareDeadline;
+    $("startBtn").hidden = sharing;
+    $("startBtn").textContent = activeSession && !sharing ? "Resume sharing" : "Start sharing";
+    $("end").hidden = !activeSession;
+    $("end").textContent = sharing ? "Stop sharing" : "End session";
   }
   function enterApp() {
     entered = true;
     $("ask").hidden = true; $("dock").hidden = false;
-    $("sheetRoom").textContent = `Room ${roomCode} · End-to-end encrypted — the server only relays scrambled locations and can't read them. Sharing stops by itself when time runs out.`;
+    $("sheetRoom").textContent = roomCode;
     updateWho(); updateSheetInfo();
     if (meHasFix) flyToMe();
   }
@@ -1074,19 +1101,36 @@
     if (sharing) sendNow();
   });
 
-  $("share").onclick = () => { $("sheet").hidden = false; $("msg").textContent = ""; updateSheetInfo(); };
-  $("shut").onclick = () => $("sheet").hidden = true;
+  function openSheet() {
+    $("msg").textContent = "";
+    $("copyLabel").textContent = "Copy invite link";
+    $("scrim").hidden = false;
+    $("sheet").hidden = false;
+    updateSheetInfo();
+  }
+  function closeSheet() {
+    $("sheet").hidden = true;
+    $("scrim").hidden = true;
+  }
+  $("share").onclick = openSheet;
+  $("shut").onclick = closeSheet;
+  $("scrim").onclick = closeSheet;
+  document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("sheet").hidden) closeSheet(); });
   $("startBtn").onclick = () => {
     if (prec === 2) { prec = 0; syncSeg(); }
-    startSharing();
+    startSharing({ reset: false });
     dirty = true;
   };
   $("end").onclick = () => { stopSharing(false); $("msg").textContent = "Sharing ended. Tap \"Start sharing\" to share again."; showToast("Location sharing stopped."); };
+  let copyLabelTimer = null;
   $("copy").onclick = async () => {
     const invite = `${location.origin}${location.pathname}#room=${roomCode}${roomSecretB64 ? `&k=${roomSecretB64}` : ""}`;
     await copyToClipboard(invite);
     $("msg").textContent = invite;
     showToast("Invite link copied!");
+    $("copyLabel").textContent = "Copied!";
+    clearTimeout(copyLabelTimer);
+    copyLabelTimer = setTimeout(() => { $("copyLabel").textContent = "Copy invite link"; }, 1800);
   };
   if (navigator.share) $("nativeShare").hidden = false;
   $("nativeShare").onclick = async () => {
@@ -1111,7 +1155,7 @@
     peers.clear();
     sel = null; meet = null; follow = false;
     $("card").hidden = true; elDirs.hidden = true; $("follow").textContent = "Follow";
-    $("sheet").hidden = true; $("list").hidden = true;
+    $("sheet").hidden = true; $("scrim").hidden = true; $("list").hidden = true;
     $("who").setAttribute("aria-expanded", "false");
     $("dock").hidden = true;
     X.clearRect(0, 0, W, H);
