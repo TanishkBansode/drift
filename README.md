@@ -1,20 +1,18 @@
 # Drift
 
-Live location sharing in private rooms, on a tilted 3D city map.
+Live location sharing in private, end-to-end encrypted rooms on a tilted 3D city map.
 
-Create a room, share its invite link, and everyone in the room sees each
-other's live position — with movement trails, distance and speed, meet-halfway,
-and follow mode. No accounts, no database, no API keys.
+**Live:** https://drift-live-tb849.web.app
 
 ## Features
 
-- **Rooms** — create a room and share its invite link; locations are
-  end-to-end encrypted with a key that lives only in that link.
-- **Precision levels** — Exact, Fuzzy (±400 m zone), or Hidden (paused).
-  Sharing is timed (15 min – 4 h, or no limit) and stops automatically.
-- **Live map** — smoothed GPS trails, speed/mode labels, distance, ETA,
-  off-screen indicators, and three map themes. POI, park, water, and
-  house-number labels appear as you zoom in.
+- **Serverless Firebase stack** — Firebase Hosting, Authentication (Google Sign-In), Cloud Firestore (profiles, friends, E2EE invites), and Realtime Database (ephemeral encrypted room relay).
+- **Zero-knowledge E2EE**
+  - Room locations and status notes are encrypted client-side with `AES-256-GCM` using a 32-byte secret carried only in the invite link's `#k=` fragment.
+  - Friend invites are encrypted with the recipient's `ECDH P-256` public key (private key is non-extractable in **IndexedDB**). Plaintext room keys, invite URLs, coordinates, and status notes never touch Firebase.
+  - Zero external routing, ETA, or geocoding API calls — distance and the local **Guide** bearing line are computed entirely on-device.
+- **Rooms & Friends** — create/join encrypted rooms, nudge view-only members to share (`Request`), invite friends online or offline, set an ephemeral 20-minute **Status note** above your pin, and switch between **Auto / Light / Dark** themes (UI + OpenFreeMap vector tiles).
+- **Installable PWA** — network-first service worker (`sw.js`) and crisp raster icons for Android and iOS home screens.
 
 ## Local development
 
@@ -23,43 +21,14 @@ npm install
 npm start   # http://localhost:5500/
 ```
 
-## Deployment
+## Deployment (Firebase + GitHub Actions)
 
-Drift is two pieces that can be deployed together or separately:
+Every push to `main` deploys Firebase Hosting automatically via `.github/workflows/firebase-deploy.yml` (requires the `FIREBASE_SERVICE_ACCOUNT_DRIFT_LIVE_TB849` GitHub repository secret).
 
-- a static client (`index.html`, `app.js`, …)
-- a Node relay (`server.js`) that serves the client and forwards positions
-  over a WebSocket endpoint at `/ws`
+Manual deploy:
 
-Deployed together (the default), one Node process serves both — any host
-that runs Node works. Deployed separately (e.g. static hosting for the
-client, a Node host for the relay), set `window.DRIFT_RELAY_URL` in
-`config.js` to the relay's `wss://…/ws` address.
+```bash
+npx -y firebase-tools@latest deploy --only hosting,firestore:rules,database --project drift-live-tb849
+```
 
-Note that browsers only expose geolocation on HTTPS or localhost, so serve
-the page over HTTPS in production.
-
-## How it works
-
-- `server.js` — static file server + in-memory WebSocket relay. Rooms exist
-  only while members are connected; nothing is persisted. It forwards only
-  encrypted location blobs (`d`) and never sees plaintext coordinates.
-- Locations are end-to-end encrypted in `app.js` (AES-256-GCM; HKDF key from
-  a 32-byte room secret carried only in the invite link's `#k=` fragment).
-- `app.js` — map, canvas overlay, geolocation, and (for trails)
-  accuracy gating → teleport breaks → simplification → smoothing.
-- `index.html` — UI shell and styles.
-
-## Limitations
-
-- The relay cannot read locations: clients encrypt them before sending, and
-  the room key exists only in the invite link (and on each member's device).
-  Anyone with the link can join and decrypt, so only share links with
-  intended members. The relay still sees room codes, display names, connect
-  times, and message timing/sizes. As with any web app, whoever serves the
-  page itself could tamper with the code — use a deployment you trust.
-  Typing only a room code no longer joins a room; paste the full invite link.
-- Browsers pause geolocation in background tabs, so sharing works while the
-  app is foregrounded. Stale positions expire and disconnected members are
-  shown with a last-seen time.
-- Map tiles are provided by [OpenFreeMap](https://openfreemap.org).
+Map tiles are provided by [OpenFreeMap](https://openfreemap.org).

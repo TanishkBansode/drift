@@ -6,10 +6,65 @@
   const calm = matchMedia("(prefers-reduced-motion:reduce)").matches;
 
   const TH = {
-    fiord: { road: "#2c3860", land: "#1b2443", top: "#3b4a7a", s1: "#2b375f", s2: "#232d50", water: "#123a5c", park: "#1d3d48" },
-    obsidian: { road: "#25272d", land: "#0d0e11", top: "#2b2e36", s1: "#1e2027", s2: "#17191e", water: "#0b2030", park: "#12231b" },
-    daylight: { road: "#fff", land: "#e8e6e1", top: "#f7f5f1", s1: "#cfccc5", s2: "#bdbab4", water: "#a9d3ea", park: "#c5e0bd" }
+    dark: {
+      land: "#0f141b",
+      park: "#121e1a",
+      water: "#0b1a2b",
+      roadMinor: "#1b232e",
+      roadMajor: "#25303f",
+      s1: "#1a222d",
+      top: "#263242",
+      label: "#94a3b8",
+      halo: "#0f141b"
+    },
+    light: {
+      land: "#e8e6e1",
+      park: "#c5e0bd",
+      water: "#a9d3ea",
+      roadMinor: "#f4f3ef",
+      roadMajor: "#ffffff",
+      s1: "#cfccc5",
+      top: "#f7f5f1",
+      label: "#475069",
+      halo: "#e8e6e1"
+    }
   };
+  const THEME_KEY = "drift:theme";
+  const mqDark = matchMedia("(prefers-color-scheme: dark)");
+  let themePref = (() => {
+    const v = localStorage.getItem(THEME_KEY);
+    return v === "light" || v === "dark" || v === "auto" ? v : "auto";
+  })();
+  const isDark = () => document.documentElement.dataset.theme === "dark";
+  function syncThemeSeg() {
+    const el = $("themeSeg");
+    if (!el) return;
+    for (const b of el.children) {
+      b.setAttribute("aria-pressed", String(b.dataset.themePref === themePref));
+    }
+  }
+  function applyTheme(pref, opts = {}) {
+    themePref = pref === "light" || pref === "dark" ? pref : "auto";
+    try { localStorage.setItem(THEME_KEY, themePref); } catch (_) { }
+    const nextDark = themePref === "dark" || (themePref === "auto" && mqDark.matches);
+    const nextTheme = nextDark ? "dark" : "light";
+    const changed = document.documentElement.dataset.theme !== nextTheme;
+    document.documentElement.dataset.theme = nextTheme;
+    document.body.dataset.m = nextDark ? "obsidian" : "daylight";
+    const tc = document.querySelector('meta[name="theme-color"]');
+    if (tc) tc.content = nextDark ? "#0F141B" : "#F8FAFC";
+    syncThemeSeg();
+    if (changed && !opts.silent && map) {
+      const center = map.getCenter(), zoom = map.getZoom(), pitch = map.getPitch(), bearing = map.getBearing();
+      map.setStyle(style());
+      map.once("style.load", () => {
+        map.jumpTo({ center, zoom, pitch, bearing });
+        const vis = map.getPitch() > 8;
+        if (map.getLayer("bld")) map.setLayoutProperty("bld", "visibility", vis ? "visible" : "none");
+      });
+    }
+    dirty = true;
+  }
 
   // ----- helpers -----
   function escapeHtml(s) {
@@ -47,11 +102,228 @@
     for (const ch of String(id)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
     return PALETTE[h % PALETTE.length];
   }
+  const DATA_AVATAR_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+  function isSafeAvatarUrl(raw) {
+    if (typeof raw !== "string" || !raw) return false;
+    if (raw.startsWith("data:")) return raw.length <= 16000 && DATA_AVATAR_RE.test(raw);
+    if (raw.length > 512) return false;
+    try { return new URL(raw).protocol === "https:"; } catch { return false; }
+  }
+  const avatarImgCache = new Map(); // url -> { img, ok, failed }
+  function getAvatarImage(url) {
+    if (!isSafeAvatarUrl(url)) return null;
+    let entry = avatarImgCache.get(url);
+    if (!entry) {
+      const img = new Image();
+      img.referrerPolicy = "no-referrer";
+      entry = { img, ok: false, failed: false };
+      img.onload = () => { entry.ok = true; dirty = true; };
+      img.onerror = () => { entry.failed = true; };
+      img.src = url;
+      if (avatarImgCache.size > 64) avatarImgCache.clear();
+      avatarImgCache.set(url, entry);
+    }
+    return entry.ok ? entry.img : null;
+  }
+  function renderAvatarEl(el, url, name, color) {
+    if (!el) return;
+    const ch = ((name || "").trim()[0] || "?").toUpperCase();
+    el.style.background = color;
+    const safe = isSafeAvatarUrl(url) ? url : "";
+    if (el._avatarKey === `${ch}|${safe}|${color}`) return;
+    el._avatarKey = `${ch}|${safe}|${color}`;
+    el.textContent = ch;
+    if (safe) {
+      const img = document.createElement("img");
+      img.alt = "";
+      img.referrerPolicy = "no-referrer";
+      img.onerror = () => img.remove();
+      img.src = safe;
+      el.appendChild(img);
+    }
+  }
+  function avatarHtml(url, name, color, size = 34) {
+    const ch = escapeHtml(((name || "").trim()[0] || "?").toUpperCase());
+    const safe = isSafeAvatarUrl(url) ? url : "";
+    return `<span class="avatar" style="flex:none;width:${size}px;height:${size}px;border-radius:50%;display:grid;place-items:center;font-weight:700;color:#111;border:2px solid rgba(255,255,255,.85);background:${color};position:relative;overflow:hidden">${ch}${safe ? `<img src="${escapeHtml(safe)}" alt="" referrerpolicy="no-referrer" style="position:absolute;inset:0;width:100%;height:100%;object-fit:cover" onerror="this.remove()">` : ""}</span>`;
+  }
+  function resizeAvatarFile(file) {
+    return new Promise((resolve, reject) => {
+      if (!file || !/^image\/(jpeg|png|webp|gif)$/.test(file.type)) {
+        return reject(new Error("Choose a JPG, PNG, WebP, or GIF image."));
+      }
+      if (file.size > 10 * 1024 * 1024) {
+        return reject(new Error("Image is too large (max 10 MB)."));
+      }
+      const reader = new FileReader();
+      reader.onerror = () => reject(new Error("Could not read that image."));
+      reader.onload = () => {
+        const img = new Image();
+        img.onerror = () => reject(new Error("Could not load that image."));
+        img.onload = () => {
+          const size = 128;
+          const cv2 = document.createElement("canvas");
+          cv2.width = size; cv2.height = size;
+          const ctx = cv2.getContext("2d");
+          const side = Math.min(img.width, img.height);
+          const sx = (img.width - side) / 2, sy = (img.height - side) / 2;
+          ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+          let out = cv2.toDataURL("image/jpeg", 0.78);
+          if (out.length > 15000) out = cv2.toDataURL("image/jpeg", 0.58);
+          if (out.length > 15500) {
+            const cv3 = document.createElement("canvas");
+            cv3.width = 96; cv3.height = 96;
+            cv3.getContext("2d").drawImage(cv2, 0, 0, 96, 96);
+            out = cv3.toDataURL("image/jpeg", 0.65);
+          }
+          resolve(out);
+        };
+        img.src = reader.result;
+      };
+      reader.readAsDataURL(file);
+    });
+  }
 
   // ----- identity / room -----
   // Ephemeral per-session id (deliberately not persisted: no cross-room linkability).
   const clientId = crypto.randomUUID ? crypto.randomUUID() : "c" + Math.random().toString(36).slice(2) + Date.now().toString(36);
+  let authUser = null, authConfigured = false, authReady = false;
   let myName = localStorage.getItem("drift:name") || "";
+  let myAvatar = "", myAvatarMode = "initials";
+  let draftAvatar = "", draftAvatarMode = "initials";
+  const profileKeyFor = uid => uid ? `drift:profile:${uid}` : "drift:profile:local";
+  function loadStoredProfile(uid) {
+    try {
+      const raw = localStorage.getItem(profileKeyFor(uid));
+      return raw ? JSON.parse(raw) : null;
+    } catch { return null; }
+  }
+  function saveStoredProfile(uid, data) {
+    try { localStorage.setItem(profileKeyFor(uid), JSON.stringify(data)); } catch (_) { }
+  }
+  function myColor() { return colorFor(authUser?.uid || myName || clientId); }
+  function renderSelfAvatars() {
+    const c = myColor();
+    const label = myName || authUser?.displayName || authUser?.email || "?";
+    renderAvatarEl($("profileBtnAvatar"), myAvatar, label, c);
+    renderAvatarEl($("accountAvatar"), myAvatar, label, c);
+  }
+  function renderAuthUI() {
+    const authGate = $("authGate");
+    const accountBar = $("accountBar");
+    const joinForm = $("joinForm");
+    const nameField = $("nameField");
+    const signInBtn = $("googleSignIn");
+    const signOutWrap = $("profileSignOutWrap");
+    if (!authConfigured) {
+      authGate.hidden = true;
+      accountBar.hidden = true;
+      joinForm.hidden = false;
+      nameField.hidden = false;
+      signOutWrap.hidden = true;
+      renderSelfAvatars();
+      return;
+    }
+    if (!authReady) {
+      authGate.hidden = false;
+      signInBtn.disabled = true;
+      $("googleSignInLabel").textContent = "Checking sign-in…";
+      accountBar.hidden = true;
+      joinForm.hidden = true;
+      signOutWrap.hidden = true;
+      return;
+    }
+    signInBtn.disabled = false;
+    $("googleSignInLabel").textContent = "Continue with Google";
+    if (!authUser) {
+      authGate.hidden = false;
+      if (window.DriftAuth?.initError) $("why").textContent = window.DriftAuth.initError;
+      accountBar.hidden = true;
+      joinForm.hidden = true;
+      signOutWrap.hidden = true;
+      return;
+    }
+    authGate.hidden = true;
+    accountBar.hidden = false;
+    joinForm.hidden = false;
+    nameField.hidden = true;
+    signOutWrap.hidden = false;
+    $("accountName").textContent = myName || authUser.displayName || "Drift user";
+    $("accountEmail").textContent = authUser.email || "Signed in with Google";
+    renderSelfAvatars();
+  }
+  function applyAuthState(detail) {
+    authConfigured = !!detail?.configured;
+    authReady = !!detail?.ready;
+    authUser = detail?.user || null;
+    if (authUser) {
+      const saved = loadStoredProfile(authUser.uid);
+      const googlePhoto = isSafeAvatarUrl(authUser.photoURL) ? authUser.photoURL : "";
+      myName = (saved?.name || authUser.displayName || authUser.email?.split("@")[0] || "Friend").trim().slice(0, 40);
+      if (saved?.avatarMode === "custom" && isSafeAvatarUrl(saved.avatar)) {
+        myAvatar = saved.avatar;
+        myAvatarMode = "custom";
+      } else if (saved?.avatarMode === "initials") {
+        myAvatar = "";
+        myAvatarMode = "initials";
+      } else {
+        myAvatar = googlePhoto;
+        myAvatarMode = googlePhoto ? "google" : "initials";
+      }
+      localStorage.setItem("drift:name", myName);
+      $("yourName").value = myName;
+      if (entered && wsOpen) sendWS({ type: "profile", name: myName, avatar: myAvatar || null });
+      window.DriftSocial?.initForUser(authUser, { name: myName, avatar: myAvatarMode === "custom" ? myAvatar : (myAvatarMode === "initials" ? null : googlePhoto) })
+        .then(prof => {
+          if (!prof || authUser?.uid !== prof.uid) return;
+          if (prof.displayName && prof.displayName !== myName) {
+            myName = prof.displayName;
+            localStorage.setItem("drift:name", myName);
+            $("yourName").value = myName;
+          }
+          if (prof.avatar !== undefined) {
+            const safe = isSafeAvatarUrl(prof.avatar) ? prof.avatar : "";
+            myAvatar = safe;
+            myAvatarMode = !safe ? "initials" : (safe.startsWith("data:") ? "custom" : "google");
+          }
+          saveStoredProfile(authUser.uid, { name: myName, avatar: myAvatarMode === "custom" ? myAvatar : "", avatarMode: myAvatarMode });
+          renderAuthUI();
+          renderSelfAvatars();
+          updateProfileSheetPreview();
+          if (entered && wsOpen) sendWS({ type: "profile", name: myName, avatar: myAvatar || null });
+        })
+        .catch(() => { });
+    } else if (!authConfigured) {
+      window.DriftSocial?.clear();
+      const saved = loadStoredProfile(null);
+      if (saved) {
+        if (saved.name) { myName = String(saved.name).trim().slice(0, 40); $("yourName").value = myName; }
+        if (saved.avatarMode === "custom" && isSafeAvatarUrl(saved.avatar)) {
+          myAvatar = saved.avatar;
+          myAvatarMode = "custom";
+        } else {
+          myAvatar = "";
+          myAvatarMode = "initials";
+        }
+      }
+    } else {
+      window.DriftSocial?.clear();
+      if (entered) leaveRoom();
+    }
+    renderAuthUI();
+    renderSelfAvatars();
+    updateProfileSheetPreview();
+    renderSocialChrome();
+    syncInviteLandingUI();
+    maybeShowOnboarding();
+    // Auto-join deep-link invites immediately once signed in (view-only / Hidden).
+    if (pendingInvite && !entered && (authUser || (!authConfigured && myName))) {
+      const inv = pendingInvite;
+      pendingInvite = null;
+      syncInviteLandingUI();
+      joinRoom(false, { invite: inv });
+    }
+  }
   let roomCode = "";
   function genRoomCode() {
     const chars = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
@@ -117,8 +389,21 @@
     if (!m || !Number.isFinite(m.lat) || !Number.isFinite(m.lng) || m.lat < -90 || m.lat > 90 || m.lng < -180 || m.lng > 180) return;
     // Drop stale/replayed fixes: a relayed older ciphertext must not move a pin backwards.
     if (p.updatedAt && Number.isFinite(m.ts) && m.ts < p.updatedAt) return;
+    if (typeof m.note === "string" && m.note.trim() && Number.isFinite(m.noteExp) && m.noteExp > Date.now()) {
+      const clean = m.note.trim().slice(0, 40);
+      if (p.note !== clean) p.noteAt = performance.now();
+      p.note = clean;
+      p.noteExp = m.noteExp;
+    } else {
+      p.note = "";
+      p.noteExp = 0;
+    }
     ingest(p, m.lat, m.lng, Number.isFinite(m.ts) ? m.ts : Date.now(), m.prec === 1 ? 1 : 0, Number.isFinite(m.acc) ? Math.min(10000, Math.max(0, m.acc)) : null);
   }
+  function activeNoteOf(note, exp) {
+    return note && exp > Date.now() ? note : "";
+  }
+  let pendingInvite = null; // { code, secret } from URL hash deep link
   {
     const hashInvite = parseInvite(location.hash);
     const storedCode = localStorage.getItem("drift:room") || "";
@@ -127,32 +412,138 @@
     let initSecret = hashInvite.secret;
     if (!initSecret && storedCode && storedCode === roomCode && secretIsValid(storedSecret)) initSecret = storedSecret;
     if (initSecret) { roomSecretB64 = initSecret; roomSecretCode = roomCode; }
+    if (hashInvite.code && hashInvite.secret) pendingInvite = { code: hashInvite.code, secret: hashInvite.secret };
     $("yourName").value = myName;
-    $("roomCode").value = roomCode;
+    $("roomCode").value = "";
+  }
+  function syncInviteLandingUI() {
+    const sub = $("inviteLandingSub");
+    const invActs = $("inviteLandingActions");
+    const defActs = $("defaultLandingActions");
+    const acceptBtn = $("acceptInviteLandingBtn");
+    if (!pendingInvite || entered) {
+      sub.hidden = true;
+      invActs.hidden = true;
+      defActs.hidden = false;
+      return;
+    }
+    sub.hidden = false;
+    sub.textContent = `Invited to room ${pendingInvite.code}`;
+    acceptBtn.textContent = `Join room ${pendingInvite.code}`;
+    invActs.hidden = false;
+    defActs.hidden = true;
   }
 
   // ----- state -----
   let ws = null, wsOpen = false, reconnectTimer = null, retryMs = 1000;
   let entered = false, sharing = false; // sharing = actively sending right now
-  let prec = 0; // 0 exact, 1 fuzzy, 2 hidden (paused)
+  let prec = Number(localStorage.getItem("drift:defaultPrec")) === 1 ? 1 : 0;
+  let lastPrec = prec; // 0 exact, 1 fuzzy, 2 hidden (paused)
+  let previewPrec = null; // used by first-login live preview
+  let myNote = "", myNoteExp = 0, myNoteAt = 0;
+  const NOTE_MAX = 40;
+  const NOTE_TTL_MS = 20 * 60 * 1000;
+  let meScreenPos = null; // [x, y] of own pin for tap-to-add-note
+  const firstName = s => String(s || "").trim().split(/\s+/)[0] || "?";
   let durSec = 3600, left = 3599;
   let shareDeadline = 0; // ms epoch, Infinity = no limit, 0 = no session
   let warned300 = false, warned60 = false;
   let wakeLock = null, gotFirstPeers = false, pendingShareSend = false;
   let locEncryptChain = Promise.resolve(); // serializes encryption so fixes stay in order
   let wid = null, lastCoords = null, meHasFix = false, lastGeoErrorToast = 0, lastSent = null;
-  let sel = null, follow = false, meet = null, hits = [], k = 0;
-  let viewVer = 0, dirty = true, mapMoving = false, lastDraw = 0, lastFollowKey = "";
+  let sel = null, guidedId = null, hits = [], k = 0;
+  let viewVer = 0, dirty = true, mapMoving = false, lastDraw = 0;
   let A = [73.8567, 18.5204], me = { x: 0, y: 0 }, anchorVer = 0; // anchorVer bumps when A jumps to our first fix
   const peers = new Map(); // id -> {id,n,dn,color,ll,updatedAt,live,gone,prec,acc,history,vel,hasVel,heading}
-  const elName = $("name"), elStats = $("stats"), elDirs = $("directions");
+  const elName = $("name"), elStats = $("stats"), elDirs = $("directions"), elGuide = $("guide"), elGuideLabel = $("guideLabel");
+  function getGuidedPeer() {
+    if (!guidedId) return null;
+    const p = peers.get(guidedId);
+    return p?.live ? p : null;
+  }
+  function syncGuideButton() {
+    const active = !!sel && guidedId === sel.id;
+    elGuide.setAttribute("aria-pressed", String(active));
+    elGuideLabel.textContent = active ? "Guiding" : "Guide";
+  }
+  function syncGuidePill() {
+    const pill = $("guidePill");
+    const gp = getGuidedPeer();
+    if (!entered || !gp || !$("card").hidden) {
+      pill.hidden = true;
+      return;
+    }
+    pill.hidden = false;
+    const dn = gp.dn || gp.n;
+    renderAvatarEl($("guideAvatar"), gp.avatar, dn, gp.color);
+    const html = meHasFix
+      ? `${escapeHtml(dn)} · <span class="n">${fm(distTo(personPos(gp)))}</span>`
+      : escapeHtml(dn);
+    if ($("guideText")._html !== html) {
+      $("guideText")._html = html;
+      $("guideText").innerHTML = html;
+    }
+  }
+  function frameGuide(p) {
+    if (!map || !p?.live) return;
+    const q = personPos(p);
+    if (meHasFix) {
+      const b = new maplibregl.LngLatBounds().extend(ll(me.x, me.y)).extend(ll(q.x, q.y));
+      map.fitBounds(b, { padding: { top: 100, bottom: 200, left: 60, right: 60 }, maxZoom: 17.5, duration: calm ? 0 : 500 });
+    } else {
+      map.easeTo({ center: ll(q.x, q.y), zoom: Math.max(map.getZoom(), 15.5), duration: calm ? 0 : 500 });
+    }
+  }
 
-  // ----- websocket relay -----
-  function sendWS(obj) { if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj)); }
+  // ----- relay (Firebase RTDB when configured, else WebSocket fallback) -----
+  let usingRtdb = false;
+  function sendWS(obj) {
+    if (usingRtdb && window.DriftRelay) {
+      if (obj.type === "loc") window.DriftRelay.sendLoc(obj.d);
+      else if (obj.type === "hide") window.DriftRelay.sendHide();
+      else if (obj.type === "profile") window.DriftRelay.sendProfile({ name: obj.name, avatar: obj.avatar });
+      return;
+    }
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(obj));
+  }
   function connectWS() {
     clearTimeout(reconnectTimer);
     try { ws?.close(); } catch (_) { }
+    ws = null;
+    window.DriftRelay?.disconnect?.();
     gotFirstPeers = false;
+    usingRtdb = !!(window.DriftRelay?.isEnabled?.() && !((window.DRIFT_RELAY_URL || "").trim()));
+    if (usingRtdb) {
+      const ep = roomEpoch;
+      window.DriftRelay.connect({
+        room: roomCode,
+        id: clientId,
+        uid: authUser.uid,
+        name: myName,
+        avatar: myAvatar || null,
+        onConn: ok => { if (ep !== roomEpoch) return; wsOpen = ok; updateWho(); },
+        onPeers: list => { if (ep === roomEpoch) onPeers(list || []); },
+        onLoc: (fromId, blob) => {
+          if (ep !== roomEpoch || !roomCryptoKey) return;
+          const p = peers.get(fromId); if (!p) return;
+          const key = roomCryptoKey;
+          decryptLocBlob(blob, fromId, key)
+            .then(m => { if (ep === roomEpoch && peers.get(fromId) === p) ingestDecrypted(p, m); })
+            .catch(() => { });
+        },
+        onHide: fromId => {
+          if (ep !== roomEpoch) return;
+          const p = peers.get(fromId);
+          if (p) { p.live = false; p.gone = false; p.note = ""; p.noteExp = 0; afterPeersChanged(); }
+        },
+        onRequest: req => {
+          if (ep !== roomEpoch) return;
+          showIncomingLocationRequest(req);
+        },
+        onError: msg => showToast(msg || "Room sync error", true)
+      }).catch(err => showToast(err?.message || "Could not connect to room.", true));
+      return;
+    }
     const relayOverride = (window.DRIFT_RELAY_URL || "").trim();
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const sock = new WebSocket(relayOverride || `${proto}//${location.host}/ws`);
@@ -160,7 +551,7 @@
     sock.onopen = () => {
       if (ws !== sock) return;
       wsOpen = true; retryMs = 1000;
-      sendWS({ type: "join", id: clientId, name: myName, room: roomCode });
+      sendWS({ type: "join", id: clientId, uid: authUser?.uid || null, name: myName, avatar: myAvatar || null, room: roomCode });
       updateWho();
     };
     sock.onmessage = e => {
@@ -193,7 +584,7 @@
     sock.onerror = () => { try { sock.close(); } catch (_) { } };
   }
   function fastReconnect() {
-    if (!entered || (ws && ws.readyState === WebSocket.OPEN)) return;
+    if (!entered || usingRtdb || (ws && ws.readyState === WebSocket.OPEN)) return;
     retryMs = 1000;
     connectWS();
   }
@@ -207,10 +598,13 @@
       let p = peers.get(entry.id);
       const isNew = !p;
       if (!p) {
-        p = { id: entry.id, n: entry.name || "Friend", dn: entry.name || "Friend", color: colorFor(entry.id), ll: null, updatedAt: 0, live: false, gone: false, prec: 0, acc: null, history: [], vel: null, hasVel: false, heading: -Math.PI / 2 };
+        p = { id: entry.id, uid: null, n: entry.name || "Friend", dn: entry.name || "Friend", avatar: null, color: colorFor(entry.id), ll: null, updatedAt: 0, live: false, gone: false, prec: 0, acc: null, history: [], vel: null, hasVel: false, heading: -Math.PI / 2 };
         peers.set(entry.id, p);
       }
+      p.uid = typeof entry.uid === "string" ? entry.uid : p.uid;
       p.n = entry.name || p.n;
+      const nextAvatar = isSafeAvatarUrl(entry.avatar) ? entry.avatar : null;
+      if (p.avatar !== nextAvatar) { p.avatar = nextAvatar; dirty = true; }
       if (entry.connected === false) { p.gone = true; p.live = false; }
       else {
         p.gone = false;
@@ -241,17 +635,24 @@
   }
   function afterPeersChanged() {
     if (sel && !peers.get(sel.id)?.live) {
-      sel = null; meet = null; follow = false;
-      $("card").hidden = true; elDirs.hidden = true; $("follow").textContent = "Follow";
+      sel = null;
+      $("card").hidden = true; elDirs.hidden = true; syncDock();
     }
+    if (guidedId && !peers.get(guidedId)?.live) {
+      guidedId = null;
+    }
+    syncGuideButton();
+    syncGuidePill();
     updateWho();
     updateSheetInfo();
+    renderSocialChrome();
     if (!$("list").hidden) scheduleRenderList();
   }
+  const isTypingIn = el => !!(el && el.contains(document.activeElement) && document.activeElement?.tagName === "INPUT");
   let listTimer = null;
   function scheduleRenderList() {
-    if (listTimer) return;
-    listTimer = setTimeout(() => { listTimer = null; if (!$("list").hidden) renderList(); }, 400);
+    if (listTimer || isTypingIn($("list"))) return;
+    listTimer = setTimeout(() => { listTimer = null; if (!$("list").hidden && !isTypingIn($("list"))) renderList(); }, 400);
   }
 
   // ----- trail geometry (pure: lng/lat in, ground metres out; cached-build only) -----
@@ -510,10 +911,9 @@
     }
     return path;
   }
-  const DAY = { "#ffb648": "#92400e", "#5ee6b0": "#047857", "#6fd3ff": "#0369a1", "#ff7a9c": "#be123c", "#b79cff": "#6d28d9", "#ffd86f": "#854d0e", "#7ae7d4": "#0f766e", "#ff9d6f": "#c2410c", "#fff": "#14182b" };
   const pillW = new Map();
-  function pill(x, y, text, c) {
-    const dk = document.body.dataset.m !== "daylight";
+  function pill(x, y, text) {
+    const dk = isDark();
     let w = pillW.get(text);
     if (w === undefined) {
       X.font = '600 12.5px "Space Grotesk",sans-serif';
@@ -522,27 +922,117 @@
       pillW.set(text, w);
     }
     const h = 26;
-    X.fillStyle = "rgba(4,8,20,.22)"; X.beginPath(); X.roundRect(x - w / 2, y - h / 2 + 3, w, h, h / 2); X.fill();
-    X.fillStyle = dk ? "rgba(13,19,42,.92)" : "rgba(255,255,255,.95)"; X.beginPath(); X.roundRect(x - w / 2, y - h / 2, w, h, h / 2); X.fill();
-    X.strokeStyle = dk ? "rgba(255,255,255,.18)" : "rgba(20,24,43,.14)"; X.lineWidth = 1; X.stroke();
+    X.fillStyle = dk ? "rgba(0,0,0,.28)" : "rgba(17,24,39,.14)"; X.beginPath(); X.roundRect(x - w / 2, y - h / 2 + 2, w, h, h / 2); X.fill();
+    X.fillStyle = dk ? "rgba(20,24,31,.94)" : "rgba(255,255,255,.95)"; X.beginPath(); X.roundRect(x - w / 2, y - h / 2, w, h, h / 2); X.fill();
+    X.strokeStyle = dk ? "rgba(255,255,255,.12)" : "rgba(17,24,39,.12)"; X.lineWidth = 1; X.stroke();
     X.font = '600 12.5px "Space Grotesk",sans-serif';
-    X.fillStyle = dk ? c : (DAY[c] || "#14182b");
-    X.textAlign = "center"; X.textBaseline = "middle"; X.fillText(text, x, y + 1);
+    X.fillStyle = dk ? "#f3f4f6" : "#111827";
+    X.textAlign = "center"; X.textBaseline = "middle"; X.fillText(text, x, y + 0.5);
   }
   const distTo = p => Math.hypot(p.x - me.x, p.y - me.y);
   const fm = d => d < 1000 ? Math.round(d / 10) * 10 + " m" : (d / 1000).toFixed(1) + " km";
-  const mins = (d, v) => Math.max(1, Math.round(d * 1.25 / Math.max(v, 0.1) / 60));
-  function arc(a, b, c, T) {
+  function agoShort(ts) {
+    if (!ts) return "Offline";
+    const s = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+    if (s < 5) return "Just now";
+    if (s < 60) return `${s}s ago`;
+    if (s < 3600) return `${Math.floor(s / 60)}m ago`;
+    return `${Math.floor(s / 3600)}h ago`;
+  }
+  function connectorLine(a, b, isGuide = false) {
+    const p1 = pr(a.x, a.y), p2 = pr(b.x, b.y);
+    X.save();
     X.beginPath();
-    for (let i = 0; i <= 30; i++) {
-      const f = i / 30;
-      const q = pr(a.x + (b.x - a.x) * f, a.y + (b.y - a.y) * f, Math.sin(f * Math.PI) * Math.hypot(b.x - a.x, b.y - a.y) * .3);
-      i ? X.lineTo(...q) : X.moveTo(...q);
+    X.moveTo(p1[0], p1[1]);
+    X.lineTo(p2[0], p2[1]);
+    if (isGuide) {
+      X.strokeStyle = isDark() ? "rgba(96, 165, 250, 0.75)" : "rgba(59, 130, 246, 0.7)";
+      X.lineWidth = 2.5;
+      X.setLineDash([7, 7]);
+    } else {
+      X.strokeStyle = isDark() ? "rgba(243, 244, 246, 0.4)" : "rgba(17, 24, 39, 0.35)";
+      X.lineWidth = 2;
+      X.setLineDash([6, 6]);
     }
-    X.strokeStyle = "rgba(5,8,18,.30)"; X.lineWidth = 5; X.lineCap = "round"; X.stroke(); // underlay keeps the arc readable on light maps
-    X.strokeStyle = c; X.lineWidth = 2.25; X.setLineDash([7, 7]); X.lineDashOffset = calm ? 0 : -T * 25; X.stroke(); X.setLineDash([]);
+    X.lineCap = "round";
+    X.stroke();
+    X.restore();
   }
 
+  function speechBubble(cx, bottomY, text, animStart = 0) {
+    const dk = isDark();
+    const maxW = 160;
+    const padX = 10, padY = 4, lineH = 15;
+    // Quick 150ms scale/fade entrance animation
+    const elapsed = calm || !animStart ? 150 : Math.max(0, performance.now() - animStart);
+    const t = Math.min(1, elapsed / 150);
+    const ease = 1 - (1 - t) * (1 - t);
+    const scale = 0.88 + 0.12 * ease;
+    if (t < 1) dirty = true;
+
+    X.font = '500 12px "Space Grotesk",sans-serif';
+    const words = String(text).split(/\s+/);
+    const lines = [];
+    let cur = "";
+    const usable = maxW - padX * 2;
+    for (const w of words) {
+      const cand = cur ? `${cur} ${w}` : w;
+      if (X.measureText(cand).width <= usable) { cur = cand; }
+      else {
+        if (cur) lines.push(cur);
+        if (lines.length === 2) { cur = ""; break; }
+        cur = w;
+      }
+    }
+    if (cur && lines.length < 2) lines.push(cur);
+    if (!lines.length) return;
+    const lastIdx = lines.length - 1;
+    let last = lines[lastIdx];
+    while (X.measureText(last).width > usable && last.length > 1) last = last.slice(0, -1);
+    if (last !== lines[lastIdx]) lines[lastIdx] = last.replace(/.$/, "…");
+    if (lines.length === 2 && words.join(" ").length > lines.join(" ").length + 1 && !lines[1].endsWith("…")) {
+      let s = lines[1];
+      while (X.measureText(s + "…").width > usable && s.length > 1) s = s.slice(0, -1);
+      lines[1] = s + "…";
+    }
+    const textW = Math.max(...lines.map(l => X.measureText(l).width));
+    const bw = Math.min(maxW, Math.max(36, textW + padX * 2));
+    const bh = lines.length * lineH + padY * 2;
+    const tri = 5;
+    const bx = Math.max(8, Math.min(W - bw - 8, cx - bw / 2));
+    const by = bottomY - tri - bh;
+    const ptrX = Math.max(bx + 10, Math.min(bx + bw - 10, cx));
+
+    // Inverted high-contrast bubble: #111827 on light, #F3F4F6 on dark
+    const bg = dk ? "#f3f4f6" : "#111827";
+    const fg = dk ? "#111827" : "#ffffff";
+
+    X.save();
+    X.globalAlpha = ease;
+    X.translate(ptrX, bottomY);
+    X.scale(scale, scale);
+    X.translate(-ptrX, -bottomY);
+    // Subtle shadow
+    X.fillStyle = dk ? "rgba(0,0,0,.35)" : "rgba(17,24,39,.18)";
+    X.beginPath(); X.roundRect(bx, by + 2, bw, bh, 11); X.fill();
+    // Bubble fill
+    X.fillStyle = bg;
+    X.beginPath(); X.roundRect(bx, by, bw, bh, 11); X.fill();
+    // 5px downward pointer triangle
+    X.beginPath();
+    X.moveTo(ptrX - 5, by + bh - 0.5);
+    X.lineTo(ptrX, by + bh + tri);
+    X.lineTo(ptrX + 5, by + bh - 0.5);
+    X.closePath();
+    X.fill();
+    // Text
+    X.fillStyle = fg;
+    X.textAlign = "center"; X.textBaseline = "middle";
+    lines.forEach((line, idx) => {
+      X.fillText(line, bx + bw / 2, by + padY + lineH * (idx + 0.5) + 0.5);
+    });
+    X.restore();
+  }
   function frame(ms) {
     requestAnimationFrame(frame);
     if (!entered || document.hidden || !map) return;
@@ -551,53 +1041,51 @@
     dirty = false; lastDraw = ms;
     const T = ms / 1000;
     X.clearRect(0, 0, W, H); hits = [];
-    if (sel?.live && follow) {
-      const q = personPos(sel), c = ll(q.x, q.y);
-      const fk = `${Math.round(c[0] * 1e6)},${Math.round(c[1] * 1e6)}`;
-      if (fk !== lastFollowKey) { lastFollowKey = fk; map.jumpTo({ center: c }); }
-    }
+    const guidedPeer = getGuidedPeer();
     k = 512 * 2 ** map.getZoom() / (40075017 * Math.cos(A[1] * Math.PI / 180)) * Math.sin(map.getPitch() * Math.PI / 180);
 
-    if (meHasFix) {
-      const m = pr(me.x, me.y), beat = calm ? .4 : T % 2 / 2;
-      if (prec == 1) {
-        // Ring is drawn around the snapped point actually sent, not an arbitrary offset.
-        let sx = me.x + 90, sy = me.y - 70;
-        if (lastCoords) {
+    meScreenPos = null;
+    const renderMe = meHasFix || previewPrec !== null;
+    if (renderMe) {
+      const mx = meHasFix ? me.x : 0, my = meHasFix ? me.y : 0;
+      const m = pr(mx, my), beat = calm ? .4 : T % 2 / 2;
+      const drawPrec = previewPrec !== null ? previewPrec : prec;
+      if (drawPrec == 1) {
+        let sx = mx + 90, sy = my - 70;
+        if (meHasFix && lastCoords) {
           const q = 0.004;
           const slat = Math.round(lastCoords.latitude / q) * q, slng = Math.round(lastCoords.longitude / q) * q;
           const v = xyFromLL([slng, slat]); sx = v.x; sy = v.y;
         }
-        const rp = ringPath(sx, sy, 400);
-        X.fillStyle = "#6fd3ff22"; X.fill(rp);
-        X.strokeStyle = "rgba(111,211,255,.65)"; X.lineWidth = 1.5; X.stroke(rp);
-        pill(...pr(sx, sy - 400), "400 m zone", "#6fd3ff");
-      } else if (prec == 0) {
-        const rp = ringPath(me.x, me.y, me.acc || 20);
-        X.fillStyle = "#4f7cff22"; X.fill(rp);
-        X.strokeStyle = "rgba(255,255,255,.55)"; X.lineWidth = 1.25; X.stroke(rp);
+        const rp = ringPath(sx, sy, 320);
+        X.fillStyle = isDark() ? "rgba(59,130,246,.16)" : "rgba(59,130,246,.12)"; X.fill(rp);
+        X.strokeStyle = isDark() ? "rgba(96,165,250,.45)" : "rgba(59,130,246,.35)"; X.lineWidth = 1.25; X.stroke(rp);
+        pill(...pr(sx, sy - 320), "Fuzzy zone");
+      } else if (drawPrec == 0) {
+        const rp = ringPath(mx, my, (meHasFix && me.acc) || 24);
+        X.fillStyle = isDark() ? "rgba(59, 130, 246, 0.18)" : "rgba(59, 130, 246, 0.12)"; X.fill(rp);
+        X.strokeStyle = isDark() ? "rgba(59, 130, 246, 0.32)" : "rgba(59, 130, 246, 0.25)"; X.lineWidth = 1; X.stroke(rp);
         const pr2 = 20 + beat * 70;
-        const e = pr(me.x + pr2, me.y), n = pr(me.x, me.y - pr2);
+        const e = pr(mx + pr2, my), n = pr(mx, my - pr2);
         X.beginPath();
         X.ellipse(m[0], m[1], Math.hypot(e[0] - m[0], e[1] - m[1]), Math.hypot(n[0] - m[0], n[1] - m[1]), Math.atan2(e[1] - m[1], e[0] - m[0]), 0, 6.2832);
-        X.strokeStyle = document.body.dataset.m === "daylight" ? `rgba(37,99,235,${1 - beat})` : `rgba(255,255,255,${1 - beat})`;
-        X.lineWidth = 2; X.stroke();
-        if (Number.isFinite(me.h)) {
+        X.strokeStyle = `rgba(59,130,246,${(1 - beat) * (isDark() ? 0.45 : 0.38)})`;
+        X.lineWidth = 1.5; X.stroke();
+        if (meHasFix && Number.isFinite(me.h)) {
           const a = me.h * Math.PI / 180;
-          poly([m, ...[-.35, .35].map(o => pr(me.x + Math.sin(a + o) * 150, me.y - Math.cos(a + o) * 150))], "#4f7cff55");
+          poly([m, ...[-.35, .35].map(o => pr(mx + Math.sin(a + o) * 150, my - Math.cos(a + o) * 150))], "rgba(59,130,246,0.20)");
         }
       }
-      circle(...m, 10, prec ? "#777" : "#fff", "#4f7cff");
-      pill(m[0], m[1] + 24, prec == 2 ? "Hidden" : prec == 1 ? "Fuzzy" : "You", "#fff");
+      circle(...m, 9, drawPrec === 2 ? "#9ca3af" : "#3b82f6", "#ffffff");
+      pill(m[0], m[1] + 24, drawPrec == 2 ? "Paused" : drawPrec == 1 ? "Fuzzy" : "You");
+      meScreenPos = m;
+      const mn = activeNoteOf(myNote, myNoteExp);
+      if (mn && entered) speechBubble(m[0], m[1] - 14, mn, myNoteAt);
     }
 
-    if (meet && sel?.live && meHasFix) {
-      arc(personPos(sel), meet, sel.color, T); arc(me, meet, "#fff", T);
-      const q = pr(meet.x, meet.y, 60);
-      X.fillStyle = "#fff"; X.fillRect(q[0] - 1, q[1], 2, pr(meet.x, meet.y)[1] - q[1]);
-      pill(q[0], q[1], "Meet here", "#fff");
-    } else if (sel?.live && meHasFix) {
-      arc(me, personPos(sel), sel.color, T);
+    if (meHasFix) {
+      if (guidedPeer) connectorLine(me, personPos(guidedPeer), true);
+      if (sel?.live && sel !== guidedPeer) connectorLine(me, personPos(sel), false);
     }
 
     for (const p of peers.values()) {
@@ -624,11 +1112,9 @@
           p._tp = trailPaths(segs);
         }
         X.lineCap = "round"; X.lineJoin = "round";
-        if (document.body.dataset.m === "daylight" && p._tp.length) {
-          // Subtle dark underlay keeps the taper readable on light streets;
-          // skipped on dark themes where it would read as a muddy artifact.
-          X.strokeStyle = "rgba(20,24,43,.38)";
-          p._tp.forEach((path, b) => { X.globalAlpha = 1; X.lineWidth = TRAIL_WIDTHS[b] + 1.7; X.stroke(path); });
+        if (!isDark() && p._tp.length) {
+          X.strokeStyle = "rgba(17,24,39,.32)";
+          p._tp.forEach((path, b) => { X.globalAlpha = 1; X.lineWidth = TRAIL_WIDTHS[b] + 1.5; X.stroke(path); });
         }
         X.strokeStyle = pc;
         const dim = stale ? .55 : 1;
@@ -636,10 +1122,11 @@
         X.globalAlpha = 1;
       }
 
+      const shortLabel = firstName(p.dn || p.n) + (meHasFix ? " · " + fm(distTo(q)) : "");
       if (g[0] < 20 || g[0] > W - 20 || g[1] < 90 || g[1] > H - 210) {
         const x = Math.max(52, Math.min(W - 52, g[0])), y = Math.max(110, Math.min(H - 230, g[1]));
         const x2 = y < 290 ? Math.min(x, W - 125) : x;
-        pill(x2, y, (p.dn || p.n) + " " + (meHasFix ? fm(distTo(q)) : ""), pc);
+        pill(x2, y, shortLabel);
         hits.push([x2, y, p]); continue;
       }
       X.fillStyle = "rgba(4,8,20,.28)";
@@ -648,43 +1135,66 @@
       X.fillStyle = pc; X.fillRect(g[0] - 1, top[1], 2, g[1] - top[1]);
       const h = pr(q.x + Math.cos(q.a) * 60, q.y + Math.sin(q.a) * 60), a = Math.atan2(h[1] - g[1], h[0] - g[0]);
       poly([0, 2.4, -2.4].map((o, i) => [top[0] + Math.cos(a + o) * (i ? 17 : 28), top[1] + Math.sin(a + o) * (i ? 17 : 28)]), pc);
-      const avatarStroke = document.body.dataset.m === "daylight" ? "rgba(20,24,43,.85)" : "#fff";
-      circle(...top, 17, pc, avatarStroke);
+      const avatarStroke = isDark() ? "rgba(255,255,255,.85)" : "rgba(17,24,39,.85)";
+      circle(...top, 17, pc, null);
+      const aImg = getAvatarImage(p.avatar);
+      if (aImg) {
+        X.save();
+        X.beginPath(); X.arc(top[0], top[1], 16, 0, Math.PI * 2); X.clip();
+        const side = Math.min(aImg.naturalWidth, aImg.naturalHeight);
+        const sx = (aImg.naturalWidth - side) / 2, sy = (aImg.naturalHeight - side) / 2;
+        X.drawImage(aImg, sx, sy, side, side, top[0] - 16, top[1] - 16, 32, 32);
+        X.restore();
+        circle(...top, 17, null, avatarStroke);
+      } else {
+        circle(...top, 17, null, avatarStroke);
+        X.fillStyle = "#111"; X.font = '700 15px "Space Grotesk",sans-serif'; X.textAlign = "center"; X.textBaseline = "middle";
+        X.fillText((p.dn || p.n)[0] || "?", top[0], top[1] + 1);
+      }
+      if (guidedPeer && p.id === guidedPeer.id) {
+        const ph = calm ? 0.35 : (T % 1.8) / 1.8;
+        X.save();
+        X.globalAlpha = (1 - ph) * 0.7;
+        X.beginPath(); X.arc(top[0], top[1], 21 + ph * 16, 0, Math.PI * 2);
+        X.strokeStyle = pc; X.lineWidth = 2.5; X.stroke();
+        X.restore();
+      }
       if (sel === p) circle(...top, 21, null, avatarStroke);
-      X.fillStyle = "#111"; X.font = '700 15px "Space Grotesk",sans-serif'; X.textAlign = "center"; X.textBaseline = "middle";
-      X.fillText((p.dn || p.n)[0] || "?", top[0], top[1] + 1);
-      pill(top[0], top[1] - 31, (p.dn || p.n) + (meHasFix ? " " + fm(distTo(q)) : ""), pc);
+      // Consistent vertical layout: status bubble ABOVE avatar, name + distance BELOW pin base
+      const pNote = activeNoteOf(p.note, p.noteExp);
+      if (pNote) speechBubble(top[0], top[1] - (sel === p ? 26 : 22), pNote, p.noteAt || 0);
+      pill(g[0], g[1] + 22, shortLabel);
       hits.push([...top, p]);
     }
 
+    syncGuidePill();
+
     if (sel?.live) {
-      const sp = personPos(sel), s = speedOf(sel);
+      const sp = personPos(sel);
       const dn = sel.dn || sel.n;
       if (elName.textContent !== dn) elName.textContent = dn;
-      const stopped = s !== null && s < 0.6;
-      let txt = !meHasFix ? "Locating you…"
-        : meet ? `You ${mins(distTo(meet), 1.4)} min walking, ${dn} ${stopped || s === null ? "stopped there" : mins(Math.hypot(meet.x - sp.x, meet.y - sp.y), s) + " min away"}`
-        : sel.prec === 1 ? `Fuzzy location · ${fm(distTo(sp))} away (straight-line)`
-        : stopped ? `Stopped · ${fm(distTo(sp))} away (straight-line)`
-        : `${modeLabel(sel)}${s !== null ? ", " + Math.round(s * 3.6) + " km/h" : ""}, ${fm(distTo(sp))}, ${mins(distTo(sp), s ?? 1.4)} min away (straight-line)`;
-      if (meHasFix && sel.prec !== 1 && sel.acc != null) txt += ` · ±${sel.acc} m`;
+      renderAvatarEl($("cardAvatar"), sel.avatar, dn, sel.color);
+      const stale = Date.now() - sel.updatedAt > 20000;
+      const stateLabel = sel.prec === 1 ? "Approximate" : (stale ? agoShort(sel.updatedAt) : "Live");
+      const txt = !meHasFix ? stateLabel : `${fm(distTo(sp))} away · ${stateLabel}`;
       if (elStats._txt !== txt) { elStats._txt = txt; elStats.textContent = txt; }
       if (sel.ll) {
-        const href = `https://www.google.com/maps/dir/?api=1&destination=${sel.ll[1]},${sel.ll[0]}`;
+        const href = `https://www.google.com/maps/search/?api=1&query=${sel.ll[1]},${sel.ll[0]}`;
         if (elDirs.href !== href) elDirs.href = href;
       }
+      const pNote = activeNoteOf(sel.note, sel.noteExp);
+      const cn = $("cardNote");
+      if (pNote) { cn.hidden = false; if (cn.textContent !== pNote) cn.textContent = pNote; }
+      else { cn.hidden = true; }
     }
   }
 
   // ----- map themes -----
-  const M = Object.keys(TH);
-  let mi = matchMedia("(prefers-color-scheme:light)").matches ? 2 : 0;
-  document.body.dataset.m = M[mi];
   function style() {
-    const C = TH[M[mi]];
+    const C = TH[isDark() ? "dark" : "light"];
     const l = (id, type, layer, paint, x = {}) => ({ id, type, source: "o", "source-layer": layer, paint, ...x });
     const h = ["coalesce", ["get", "render_height"], 6];
-    const label = { "text-color": mi == 2 ? "#475069" : "#98a2c6", "text-halo-color": C.land, "text-halo-width": 1.5 };
+    const label = { "text-color": C.label, "text-halo-color": C.halo, "text-halo-width": 1.5 };
     const text = { "text-field": ["get", "name"], "text-font": ["Noto Sans Regular"] };
     return {
       version: 8, glyphs: "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
@@ -694,7 +1204,8 @@
         l("green", "fill", "landcover", { "fill-color": C.park }, { filter: ["match", ["get", "class"], ["grass", "wood"], true, false] }),
         l("park", "fill", "park", { "fill-color": C.park }),
         l("water", "fill", "water", { "fill-color": C.water }),
-        l("road", "line", "transportation", { "line-color": C.road, "line-width": ["interpolate", ["exponential", 1.6], ["zoom"], 11, .6, 18, ["match", ["get", "class"], ["motorway", "trunk", "primary"], 30, ["secondary", "tertiary"], 22, ["path", "track"], 4, 14]] }, { filter: ["==", ["geometry-type"], "LineString"], layout: { "line-cap": "round", "line-join": "round" } }),
+        l("road-minor", "line", "transportation", { "line-color": C.roadMinor, "line-width": ["interpolate", ["exponential", 1.6], ["zoom"], 11, .5, 18, ["match", ["get", "class"], ["path", "track"], 4, 14]] }, { filter: ["all", ["==", ["geometry-type"], "LineString"], ["!", ["match", ["get", "class"], ["motorway", "trunk", "primary", "secondary"], true, false]]], layout: { "line-cap": "round", "line-join": "round" } }),
+        l("road-major", "line", "transportation", { "line-color": C.roadMajor, "line-width": ["interpolate", ["exponential", 1.6], ["zoom"], 11, .8, 18, ["match", ["get", "class"], ["motorway", "trunk", "primary"], 30, 22]] }, { filter: ["all", ["==", ["geometry-type"], "LineString"], ["match", ["get", "class"], ["motorway", "trunk", "primary", "secondary"], true, false]], layout: { "line-cap": "round", "line-join": "round" } }),
         l("bld", "fill-extrusion", "building", { "fill-extrusion-color": ["interpolate", ["linear"], h, 0, C.s1, 60, C.top], "fill-extrusion-height": h, "fill-extrusion-base": ["coalesce", ["get", "render_min_height"], 0], "fill-extrusion-opacity": .92 }, { minzoom: 15 }),
         l("street", "symbol", "transportation_name", label, { minzoom: 14, layout: { ...text, "text-size": 13, "symbol-placement": "line" } }),
         l("place", "symbol", "place", label, { layout: { ...text, "text-size": 14 } }),
@@ -702,7 +1213,7 @@
         l("water-label", "symbol", "water_name", label, { minzoom: 12, layout: { ...text, "text-size": 12 } }),
         l("waterway-label", "symbol", "waterway", label, { minzoom: 14, layout: { ...text, "text-size": 11, "symbol-placement": "line" } }),
         l("poi", "symbol", "poi", label, { minzoom: 15, layout: { ...text, "text-size": 11, "text-max-width": 8, "text-optional": true, "symbol-sort-key": ["get", "rank"] } }),
-        l("housenumber", "symbol", "housenumber", { "text-color": mi == 2 ? "#6e7488" : "#6b7699", "text-halo-color": C.land, "text-halo-width": 1 }, { minzoom: 18, layout: { "text-field": ["get", "housenumber"], "text-font": ["Noto Sans Regular"], "text-size": 10, "text-optional": true } })
+        l("housenumber", "symbol", "housenumber", { "text-color": isDark() ? "#64748b" : "#6e7488", "text-halo-color": C.halo, "text-halo-width": 1 }, { minzoom: 18, layout: { "text-field": ["get", "housenumber"], "text-font": ["Noto Sans Regular"], "text-size": 10, "text-optional": true } })
       ]
     };
   }
@@ -712,25 +1223,46 @@
       container: "map", style: style(), center: A, zoom: 11, pitch: 45, maxPitch: 72, attributionControl: false,
       pixelRatio: Math.min(devicePixelRatio || 1, 2), fadeDuration: 0, refreshExpiredTiles: false, maxTileCacheZoomLevels: 5
     });
-    map.addControl(new maplibregl.AttributionControl({ compact: true }), "top-left");
+    const attrib = new maplibregl.AttributionControl({ compact: true });
+    map.addControl(attrib, "bottom-left");
+    // MapLibre v4 renders <details open> and/or .maplibregl-compact-show on desktop.
+    const collapseAttrib = () => {
+      const el = document.querySelector(".maplibregl-ctrl-attrib");
+      if (!el) return;
+      el.classList.remove("maplibregl-compact-show");
+      if (el.tagName === "DETAILS" || el.hasAttribute("open")) el.removeAttribute("open");
+    };
+    collapseAttrib();
+    setTimeout(collapseAttrib, 0);
+    requestAnimationFrame(collapseAttrib);
+    map.on("load", collapseAttrib);
+    map.on("resize", collapseAttrib);
     let bldVis = null;
+    const syncNorth = () => {
+      const b = map.getBearing();
+      const rotated = Math.abs(((b % 360) + 540) % 360 - 180) >= 2;
+      $("north").hidden = !rotated;
+    };
+    map.on("rotate", syncNorth);
     map.on("pitch", () => {
       const is3d = map.getPitch() > 5;
-      $("tilt").textContent = is3d ? "2D" : "3D";
+      $("tilt").setAttribute("aria-pressed", String(is3d));
       $("tilt").setAttribute("aria-label", is3d ? "Switch to 2D" : "Switch to 3D");
       const vis = map.getPitch() > 8;
       if (vis !== bldVis) { bldVis = vis; if (map.getLayer("bld")) map.setLayoutProperty("bld", "visibility", vis ? "visible" : "none"); }
     });
     map.on("move", () => { viewVer++; dirty = true; });
     map.on("movestart", () => { mapMoving = true; });
-    map.on("moveend", () => { mapMoving = false; dirty = true; });
-    for (const e of ["mousedown", "touchstart"]) map.on(e, () => {
-      follow = false; $("follow").textContent = "Follow"; $("list").hidden = true;
-      $("who").setAttribute("aria-expanded", "false");
-    });
+    map.on("moveend", () => { mapMoving = false; syncNorth(); dirty = true; });
+    for (const e of ["mousedown", "touchstart"]) map.on(e, () => { });
     map.on("click", e => {
       const hit = hits.find(h => Math.hypot(h[0] - e.point.x, h[1] - e.point.y) < 34);
       if (hit) { pick(hit[2]); navigator.vibrate?.(8); }
+      else if (entered && meScreenPos && Math.hypot(meScreenPos[0] - e.point.x, meScreenPos[1] - e.point.y) < 28) {
+        openNotePopover(); navigator.vibrate?.(8);
+      } else if (!$("noteComposer").hidden) {
+        closeNotePopover();
+      } else if (sel) { sel = null; $("card").hidden = true; elDirs.hidden = true; syncDock(); syncGuidePill(); dirty = true; }
     });
   } else {
     $("why").textContent = "The map failed to load — check your connection and refresh.";
@@ -784,6 +1316,8 @@
       lat: Math.round(lat * 1e6) / 1e6, lng: Math.round(lng * 1e6) / 1e6, prec,
       acc: Number.isFinite(coords.accuracy) ? Math.round(coords.accuracy) : null, ts: now
     };
+    const activeN = activeNoteOf(myNote, myNoteExp);
+    if (activeN) { payload.note = activeN; payload.noteExp = myNoteExp; }
     const ep = roomEpoch, key = roomCryptoKey;
     locEncryptChain = locEncryptChain.then(async () => {
       if (ep !== roomEpoch || !key || !sharing) return; // room left / sharing stopped mid-queue
@@ -817,19 +1351,40 @@
   function fmtLeft(sec) {
     return (sec >= 3600 ? Math.floor(sec / 3600) + ":" + String(Math.floor(sec / 60) % 60).padStart(2, "0") : Math.floor(sec / 60)) + ":" + String(sec % 60).padStart(2, "0");
   }
-  function clock() {
-    const btn = $("share");
-    let label, aria;
-    if (shareDeadline === Infinity && (sharing || prec !== 2)) { label = "Live"; aria = "Sharing without a time limit. Tap for options."; }
-    else if (shareDeadline && shareDeadline !== Infinity) {
-      left = Math.max(0, Math.ceil((shareDeadline - Date.now()) / 1000));
-      label = fmtLeft(left);
-      aria = sharing ? `Sharing, ${label} left. Tap for options.` : `Sharing paused, resumes for ${label}. Tap for options.`;
-    } else { label = "Share"; aria = "Start sharing"; }
-    if (btn.textContent !== label) btn.textContent = label;
-    btn.setAttribute("aria-label", aria);
+  function syncDock() {
+    const noteOpen = !$("noteComposer").hidden;
+    const cardOpen = !noteOpen && !$("card").hidden;
+    $("dockLiveRow").hidden = noteOpen || cardOpen || !sharing;
+    $("shareOffBtn").hidden = noteOpen || cardOpen || sharing;
+    $("dock").classList.toggle("has-card", cardOpen);
+    $("dock").classList.toggle("note-open", noteOpen);
   }
-  function syncSeg() { [...$("seg").children].forEach((o, i) => o.setAttribute("aria-pressed", String(i === prec))); }
+  function fmtLeftShort(sec) {
+    if (sec < 60) return "<1m left";
+    const h = Math.floor(sec / 3600);
+    const m = Math.ceil((sec % 3600) / 60);
+    return h ? (m === 60 ? `${h + 1}h left` : m ? `${h}h ${m}m left` : `${h}h left`) : `${m}m left`;
+  }
+  function clock() {
+    syncDock();
+    const pill = $("livePill");
+    const durLeft = $("durLeft");
+    if (sharing && shareDeadline && shareDeadline !== Infinity) {
+      left = Math.max(0, Math.ceil((shareDeadline - Date.now()) / 1000));
+      pill.setAttribute("aria-label", `Live sharing, ${fmtLeft(left)} left. Tap for options.`);
+      durLeft.hidden = false;
+      const txt = fmtLeftShort(left);
+      if (durLeft.textContent !== txt) durLeft.textContent = txt;
+    } else {
+      durLeft.hidden = true;
+      if (sharing) pill.setAttribute("aria-label", "Live sharing. Tap for options.");
+    }
+  }
+  function syncSeg() {
+    const activeIdx = prec === 1 ? 1 : 0;
+    [...$("seg").children].forEach((o, i) => o.setAttribute("aria-pressed", String(i === activeIdx)));
+    syncDock();
+  }
   async function lockWake() {
     try {
       if (navigator.wakeLock && sharing && !wakeLock) {
@@ -846,15 +1401,17 @@
       warned300 = warned60 = false;
     }
     sharing = true;
-    clock(); ensureWatch(); sendNow(); lockWake(); updateSheetInfo();
+    clock(); ensureWatch(); sendNow(); lockWake(); updateSheetInfo(); updateWho();
     showToast(shareDeadline === Infinity ? "Sharing your location (no limit)" : "Sharing your location");
   }
   function stopSharing(showMsg = true) {
     const was = sharing || !!shareDeadline;
     sharing = false; shareDeadline = 0; left = 0; prec = 2;
+    myNote = ""; myNoteExp = 0; syncNoteUI();
+    window.DriftSocial?.cleanupSentInvites?.();
     syncSeg(); clock(); releaseWake();
     sendWS({ type: "hide" });
-    updateSheetInfo();
+    updateSheetInfo(); updateWho();
     if (showMsg && was) showToast("Location sharing stopped.");
   }
   // Pause = Hidden precision: stop sending, but keep the session deadline alive.
@@ -862,9 +1419,13 @@
     if (!sharing) return;
     sharing = false;
     sendWS({ type: "hide" });
-    clock(); updateSheetInfo();
+    clock(); updateSheetInfo(); updateWho();
   }
   function tickClock() {
+    if (myNote && myNoteExp && Date.now() >= myNoteExp) {
+      myNote = ""; myNoteExp = 0; syncNoteUI(); dirty = true;
+      if (sharing) sendNow();
+    }
     if (shareDeadline && shareDeadline !== Infinity) {
       left = Math.ceil((shareDeadline - Date.now()) / 1000);
       if (left <= 0) { stopSharing(false); showToast("Sharing time ended."); return; }
@@ -878,109 +1439,100 @@
 
   // ----- join flow -----
   function updateWho() {
-    const who = $("who");
-    if (!entered) { who.hidden = true; document.title = "Drift"; return; }
+    const who = $("who"), pbtn = $("profileBtn");
+    if (!entered) { who.hidden = true; pbtn.hidden = true; document.title = "Drift"; return; }
     who.hidden = false;
+    pbtn.hidden = false;
     if ($("whoName").textContent !== roomCode) $("whoName").textContent = roomCode || "drift";
-    let liveCount = 0;
-    for (const p of peers.values()) if (p.live) liveCount++;
-    const countText = wsOpen ? `${liveCount} live` : "reconnecting…";
+    let peerLive = 0;
+    for (const p of peers.values()) if (p.live) peerLive++;
+    const totalLive = peerLive + (sharing ? 1 : 0);
+    const countText = !wsOpen
+      ? "Reconnecting…"
+      : totalLive > 0
+      ? `${totalLive} live`
+      : peers.size === 0 ? "Only you" : "0 live";
     if ($("whoCount").textContent !== countText) $("whoCount").textContent = countText;
-    document.title = `Drift (${liveCount} live)`;
+    document.title = `Drift (${totalLive} live)`;
   }
-  function sheetDeadlineText() {
-    if (shareDeadline === Infinity) return "No time limit";
-    left = Math.max(0, Math.ceil((shareDeadline - Date.now()) / 1000));
-    const ends = new Date(shareDeadline).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-    return `Ends ${ends} · ${fmtLeft(left)} left`;
-  }
-  let lastSheetKey = "";
   function updateSheetInfo() {
     if (!entered) return;
-    const names = [...peers.values()].map(p => p.dn || p.n).sort((a, b) => a.localeCompare(b));
-    const precText = prec === 2 ? "Hidden" : prec === 1 ? "Fuzzy" : "Exact";
-    const state = sharing ? "live" : shareDeadline ? "paused" : "off";
-    const title = sharing ? "Sharing live" : shareDeadline ? "Sharing paused" : "Not sharing";
-    let meta;
-    if (sharing) {
-      meta = `${sheetDeadlineText()}${prec === 1 ? " · ~400 m zone" : ""}${meHasFix && Number.isFinite(me.acc) ? ` · GPS ±${Math.round(me.acc)} m` : ""}`;
-    } else if (shareDeadline) {
-      meta = `Timer keeps running · ${sheetDeadlineText()}`;
-    } else {
-      meta = "Only you can see your location";
-    }
-    const people = names.length ? `${names.length} in room · ${names.join(", ")}` : "Only you in this room so far";
-    const key = [state, title, precText, meta, people].join("|");
-    if (key === lastSheetKey) return;
-    lastSheetKey = key;
-    $("shareStatus").dataset.state = state;
-    $("statusTitle").textContent = title;
-    const badge = $("statusBadge");
-    badge.textContent = precText;
-    badge.dataset.prec = String(prec);
-    $("sheetInfo").textContent = meta;
-    const elPeople = $("sheetPeople");
-    elPeople.textContent = people;
-    elPeople.title = people;
-    const activeSession = sharing || !!shareDeadline;
     $("startBtn").hidden = sharing;
-    $("startBtn").textContent = activeSession && !sharing ? "Resume sharing" : "Start sharing";
-    $("end").hidden = !activeSession;
-    $("end").textContent = sharing ? "Stop sharing" : "End session";
+    $("end").hidden = !sharing;
+    syncDock();
   }
   function enterApp() {
     entered = true;
     $("ask").hidden = true; $("dock").hidden = false;
-    $("sheetRoom").textContent = roomCode;
-    updateWho(); updateSheetInfo();
+    updateWho(); updateSheetInfo(); syncDock();
     if (meHasFix) flyToMe();
   }
-  async function joinRoom(share) {
-    myName = $("yourName").value.trim();
-    const parsed = parseInvite($("roomCode").value);
+  async function joinRoom(share, opts = {}) {
+    if (authConfigured && !authUser) { $("why").textContent = "Sign in with Google first."; return false; }
+    myName = (authUser ? myName : $("yourName").value.trim()) || $("yourName").value.trim();
+    const parsed = opts.invite ? { code: opts.invite.code, secret: opts.invite.secret } : parseInvite($("roomCode").value);
     roomCode = parsed.code;
-    if (!myName) { $("why").textContent = "Add your name so friends can recognise you."; $("yourName").focus(); return false; }
-    if (!roomCode) { $("why").textContent = "Add a room code — or tap “New room” to create one and share its invite link."; $("roomCode").focus(); return false; }
-    // Room secret resolution: invite link > secret saved for this room >
-    // in-memory secret for this room > freshly generated (creator sharing).
-    // View-only joins never generate one — without the link's key they could
-    // not decrypt anything, so they fail closed with an explanation instead.
+    if (!myName) { $("why").textContent = "Add your name first."; (authUser ? $("accountBar") : $("yourName")).focus(); return false; }
+    if (!roomCode) { $("why").textContent = "Paste the full invite link to decrypt locations."; $("roomCode").focus(); return false; }
     let secret = parsed.secret
       || (roomSecretB64 && roomSecretCode === roomCode ? roomSecretB64 : "");
     if (!secret) {
       const storedSecret = localStorage.getItem("drift:roomkey") || "";
       if ((localStorage.getItem("drift:room") || "") === roomCode && secretIsValid(storedSecret)) secret = storedSecret;
     }
-    if (!secret && share) secret = genRoomSecretB64();
-    if (!secret) { $("why").textContent = "Paste the full invite link — its room key is what encrypts locations end-to-end. Typing only the code can't decrypt them."; $("roomCode").focus(); return false; }
+    if (!secret && (share || opts.created)) secret = genRoomSecretB64();
+    if (!secret) { $("why").textContent = "Paste the full invite link to decrypt locations."; $("roomCode").focus(); return false; }
     if (!crypto.subtle) { $("why").textContent = "Encryption needs a secure (https or localhost) page — your location was not shared."; return false; }
     let key;
     try { key = await deriveRoomKey(secret, roomCode); }
     catch (_) { $("why").textContent = "Couldn't set up encryption on this device — your location was not shared."; return false; }
+    pendingInvite = null;
     roomSecretB64 = secret; roomSecretCode = roomCode; roomCryptoKey = key; roomEpoch++;
     localStorage.setItem("drift:name", myName);
     localStorage.setItem("drift:room", roomCode);
     localStorage.setItem("drift:roomkey", secret);
-    $("roomCode").value = roomCode;
+    $("roomCode").value = "";
     try { history.replaceState(null, "", `#room=${roomCode}&k=${secret}`); } catch (_) { }
     connectWS();
     enterApp();
+    syncInviteLandingUI();
     if (share) {
       if (prec === 2) prec = 0;
       syncSeg();
       startSharing();
     } else {
       prec = 2; syncSeg(); clock();
-      showToast(`Joined room ${roomCode} (view only)`);
+      showToast(opts.created ? `Created room ${roomCode}` : `Joined room ${roomCode} (view only)`);
     }
     ensureWatch();
     return true;
   }
 
-  $("newRoom").onclick = () => { $("roomCode").value = genRoomCode(); $("roomCode").focus(); };
-  $("allow").onclick = () => {
-    if (!isSecureContext || !navigator.geolocation) { $("why").textContent = "Location only works on an https or localhost address."; return; }
-    joinRoom(true);
+  function syncJoinBtn() {
+    $("demo").disabled = !$("roomCode").value.trim();
+    if (!$("roomCode").value.trim()) $("why").textContent = "";
+  }
+  $("roomCode").addEventListener("input", syncJoinBtn);
+  syncJoinBtn();
+  $("acceptInviteLandingBtn").onclick = async () => {
+    if (!pendingInvite) return;
+    const inv = pendingInvite;
+    await joinRoom(false, { invite: inv });
+  };
+  $("cancelInviteLandingBtn").onclick = () => {
+    pendingInvite = null;
+    roomCode = ""; roomSecretB64 = ""; roomSecretCode = "";
+    try { history.replaceState(null, "", location.pathname); } catch (_) { }
+    syncInviteLandingUI();
+  };
+  $("newRoomPrimary").onclick = async () => {
+    if (authConfigured && !authUser) return;
+    const nm = (authUser ? myName : $("yourName").value.trim()) || $("yourName").value.trim();
+    if (!nm) { $("why").textContent = "Add your name first."; (authUser ? $("accountBar") : $("yourName")).focus(); return; }
+    $("why").textContent = "";
+    const code = genRoomCode();
+    const secret = genRoomSecretB64();
+    await joinRoom(false, { invite: { code, secret }, created: true });
   };
   $("demo").onclick = () => joinRoom(false);
 
@@ -992,88 +1544,569 @@
     if (s < 3600) return `${Math.floor(s / 60)} min ago`;
     return `${Math.floor(s / 3600)} h ago`;
   }
-  function renderList() {
-    const list = $("list");
-    const rows = [...peers.values()].sort((a, b) => (a.dn || a.n).localeCompare(b.dn || b.n));
-    list.innerHTML = `<div class="row" style="padding:2px 4px 8px"><b class="t" style="font-size:18px">${escapeHtml(roomCode)}</b><small>${rows.filter(p => p.live).length} sharing</small></div>` + (
-      rows.length ? rows.map(p => {
-        const dn = p.dn || p.n;
-        const d = p.live && meHasFix ? distTo(personPos(p)) : null;
-        const sub = p.live
-          ? (p.prec === 1 ? `Fuzzy zone${d !== null ? `, ${fm(d)} away` : ""}` : `${modeLabel(p)}${d !== null ? `, ${fm(d)} away` : ""}`)
-          : p.gone ? `Disconnected · last seen ${ago(p.updatedAt)}` : "Not sharing";
-        return `<button type="button" class="person" data-id="${escapeHtml(p.id)}">
-          <span class="pname" style="display:flex;gap:10px;align-items:center;min-width:0">
-            <span class="avatar" style="flex:none;width:34px;height:34px;border-radius:50%;display:grid;place-items:center;font-weight:700;color:#111;border:2px solid rgba(255,255,255,.85);background:${p.color}">${escapeHtml((dn.trim()[0] || "?").toUpperCase())}</span>
-            <span style="min-width:0;text-align:left"><b style="display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(dn)}</b><small style="color:${p.live ? "var(--ink)" : "var(--dim)"}">${escapeHtml(sub)}</small></span>
-          </span>
-          <span class="n">${d !== null ? fm(d) : ""}</span></button>`;
-      }).join("") : '<div style="padding:14px 6px"><small>Nobody else here yet. Copy your invite link from the share sheet and send it to a friend.</small></div>'
-    );
+  // ----- social UI helpers (restrained, progressive disclosure) -----
+  const ICON_USER_PLUS = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" y1="8" x2="19" y2="14"/><line x1="22" y1="11" x2="16" y2="11"/></svg>';
+  const ICON_CLOCK = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>';
+  const ICON_COPY = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>';
+  const ICON_SHARE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12v8a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-8"/><polyline points="16 6 12 2 8 6"/><line x1="12" y1="2" x2="12" y2="15"/></svg>';
+  let listTab = "room"; // "room" | "friends"
+  let activeInvite = null, inviteTimer = null, switchConfirmId = null;
+  let activeLocReq = null, locReqTimer = null;
+  let handoffInfo = null; // { name, mode: "offline" | "no_key" }
+  const sentInvites = new Set(); // uids invited during current room session
+  const reqCooldowns = new Map(); // uid -> expiresAtMs (60s cooldown)
+
+  function syncNotePresets(val) {
+    const trimmed = String(val || "").trim();
+    for (const b of $("notePresets").children) {
+      b.setAttribute("aria-pressed", String(b.dataset.note === trimmed));
+    }
   }
-  // One delegated listener (registered once) instead of rebinding on every render.
-  $("list").addEventListener("click", e => {
+  function syncNoteCounter() {
+    const len = $("noteInput").value.length;
+    $("noteCounter").textContent = `${len}/${NOTE_MAX}`;
+  }
+  function syncNoteUI() {
+    const val = $("sheetNoteVal");
+    const active = activeNoteOf(myNote, myNoteExp);
+    if (active) {
+      val.textContent = active;
+      val.classList.add("has-note");
+      $("sheetNoteChev").hidden = true;
+      $("sheetNoteClear").hidden = false;
+    } else {
+      val.textContent = "Add…";
+      val.classList.remove("has-note");
+      $("sheetNoteChev").hidden = false;
+      $("sheetNoteClear").hidden = true;
+    }
+    $("noteClear").hidden = !active;
+    syncNotePresets(active);
+  }
+  function setMyNote(raw) {
+    const val = String(raw || "").trim().slice(0, NOTE_MAX);
+    if (val) {
+      myNote = val;
+      myNoteExp = Date.now() + NOTE_TTL_MS;
+      myNoteAt = performance.now();
+    } else {
+      myNote = "";
+      myNoteExp = 0;
+      myNoteAt = 0;
+    }
+    syncNoteUI();
+    closeNotePopover();
+    dirty = true;
+    if (sharing) sendNow();
+    navigator.vibrate?.(8);
+  }
+  function openNotePopover() {
+    closeSheet();
+    $("card").hidden = true;
+    elDirs.hidden = true;
+    const active = activeNoteOf(myNote, myNoteExp);
+    $("noteInput").value = active;
+    syncNoteCounter();
+    syncNotePresets(active);
+    $("noteClear").hidden = !active;
+    $("noteComposer").hidden = false;
+    syncDock();
+    syncGuidePill();
+    setTimeout(() => $("noteInput").focus(), 30);
+  }
+  function closeNotePopover() {
+    if ($("noteComposer").hidden) return;
+    $("noteComposer").hidden = true;
+    $("noteInput").blur();
+    if (sel?.live) { $("card").hidden = false; elDirs.hidden = false; }
+    syncDock();
+    syncGuidePill();
+  }
+  function showIncomingLocationRequest(req) {
+    if (!entered || sharing) {
+      if (req?.id) window.DriftRelay?.clearLocationRequest?.(req.id);
+      return;
+    }
+    activeLocReq = req;
+    clearTimeout(locReqTimer);
+    $("reqBannerText").textContent = `${req.fromName} requested your location`;
+    $("reqBanner").hidden = false;
+    locReqTimer = setTimeout(() => {
+      if (activeLocReq?.id === req.id) dismissLocationRequest();
+    }, 45000);
+  }
+  function dismissLocationRequest() {
+    const cur = activeLocReq;
+    activeLocReq = null;
+    clearTimeout(locReqTimer);
+    $("reqBanner").hidden = true;
+    if (cur?.id) window.DriftRelay?.clearLocationRequest?.(cur.id);
+  }
+  function currentInviteUrl() {
+    return `${location.origin}${location.pathname}#room=${roomCode}${roomSecretB64 ? `&k=${roomSecretB64}` : ""}`;
+  }
+  function maybeShowOnboarding() {
+    if (!authUser || localStorage.getItem("drift_onboarded")) return;
+    const sheet = $("onboardSheet");
+    if (!sheet.hidden) return;
+    // Sync theme & default precision segmented controls
+    for (const b of $("onboardThemeSeg").children) {
+      b.setAttribute("aria-pressed", String(b.dataset.themePref === themePref));
+    }
+    const defP = lastPrec === 1 ? 1 : 0;
+    previewPrec = defP;
+    for (const b of $("onboardPrecSeg").children) {
+      b.setAttribute("aria-pressed", String(Number(b.dataset.prec) === defP));
+    }
+    $("onboardPrecHint").textContent = defP === 1 ? "Approximate ~300 m zone" : "Exact pin on the map";
+    if (!entered) $("ask").hidden = true;
+    sheet.hidden = false;
+    dirty = true;
+  }
+
+  function socialSnap() {
+    return window.DriftSocial?.getSnapshot?.() || { ready: false, friendCodeFormatted: "", requests: [], online: [], offline: [], invites: [] };
+  }
+  function statusWithPeer(p) {
+    if (!authUser || !p?.uid || p.uid === authUser.uid || !window.DriftSocial || !socialSnap().ready) return null;
+    return window.DriftSocial.statusWith(p.uid);
+  }
+  function roomPeerUids() {
+    const s = new Set();
+    for (const p of peers.values()) if (p.uid && !p.gone) s.add(p.uid);
+    return s;
+  }
+  function renderInviteBanner(snap) {
+    const banner = $("inviteBanner");
+    const inv = authUser ? (snap.invites?.[0] || null) : null;
+    if (!inv) {
+      clearTimeout(inviteTimer);
+      activeInvite = null;
+      switchConfirmId = null;
+      banner.hidden = true;
+      document.body.classList.remove("has-invite");
+      return;
+    }
+    const isNew = activeInvite?.id !== inv.id;
+    if (isNew) switchConfirmId = null;
+    activeInvite = inv;
+    renderAvatarEl($("inviteAvatar"), inv.fromAvatar, inv.fromName, colorFor(inv.fromUid));
+    $("inviteName").textContent = inv.fromName;
+    const extra = snap.invites.length > 1 ? ` (+${snap.invites.length - 1})` : "";
+    $("inviteMeta").textContent = `Room ${inv.roomCode} · Invite${extra}`;
+    $("inviteJoin").textContent = switchConfirmId === inv.id ? "Switch?" : "Join";
+    banner.hidden = false;
+    document.body.classList.add("has-invite");
+    if (isNew) {
+      clearTimeout(inviteTimer);
+      const ttl = Math.max(1000, inv.expiresAtMs - Date.now());
+      inviteTimer = setTimeout(() => {
+        if (activeInvite?.id === inv.id) {
+          window.DriftSocial?.dismissInviteLocal?.(inv.id);
+        }
+      }, Math.min(ttl, 60000));
+    }
+  }
+  function renderSocialChrome() {
+    const snap = socialSnap();
+    const hasPending = !!authUser && snap.requests.length > 0;
+    $("whoDot").hidden = !hasPending;
+
+    // #ask quiet footer row (only when signed in)
+    const askWrap = $("askFriendsWrap");
+    if (!authUser) {
+      askWrap.hidden = true;
+    } else {
+      askWrap.hidden = false;
+      $("askFriendsDot").hidden = !hasPending;
+      const meta = hasPending
+        ? `· ${snap.requests.length} request${snap.requests.length > 1 ? "s" : ""}`
+        : snap.online.length ? `· ${snap.online.length} online` : "";
+      $("askFriendsMeta").textContent = meta;
+    }
+
+    // #profileSheet tappable friend code chip (no "Code:" prefix, matches Friends sheet)
+    const codeBtn = $("profileFriendCode");
+    if (authUser && snap.friendCodeFormatted) {
+      codeBtn.hidden = false;
+      codeBtn.innerHTML = `<span class="code">${escapeHtml(snap.friendCodeFormatted)}</span>${ICON_COPY}`;
+    } else {
+      codeBtn.hidden = true;
+    }
+
+    renderInviteBanner(snap);
+    if (!$("list").hidden && !isTypingIn($("list"))) {
+      scheduleRenderList();
+    }
+  }
+  function renderFriendsMarkup(snap) {
+    if (!snap.ready) return `<div class="social-empty">Loading…</div>`;
+    const inRoom = roomPeerUids();
+    const now = Date.now();
+    const sections = [];
+    if (snap.friendCodeFormatted) {
+      sections.push(`<div class="friend-code-bar"><small>Your code</small><button type="button" class="friend-code-chip" data-act="copy-own-code" aria-label="Copy friend code"><span class="code">${escapeHtml(snap.friendCodeFormatted)}</span>${ICON_COPY}</button></div>`);
+    }
+    if (snap.requests.length) {
+      sections.push(`<div class="social-group-label">Requests · ${snap.requests.length}</div>` + snap.requests.map(r => `
+        <div class="person-row">
+          <div class="person-main">${avatarHtml(r.avatar, r.displayName, colorFor(r.uid), 34)}
+            <div class="person-copy"><b>${escapeHtml(r.displayName)}</b></div>
+          </div>
+          <div class="person-end">
+            <button type="button" class="icon-ghost" data-act="decline-req" data-uid="${escapeHtml(r.uid)}" aria-label="Decline">✕</button>
+            <button type="button" class="row-pill is-accept" data-act="accept-req" data-uid="${escapeHtml(r.uid)}">Accept</button>
+          </div>
+        </div>`).join(""));
+    }
+    const friendRow = (f, online) => {
+      const invited = entered && sentInvites.has(f.uid);
+      const right = entered && inRoom.has(f.uid)
+        ? `<span class="row-muted-tag">In room</span>`
+        : invited
+        ? `<span class="row-muted-tag">Invited</span>`
+        : `<button type="button" class="row-pill" data-act="invite" data-uid="${escapeHtml(f.uid)}" data-name="${escapeHtml(f.displayName)}">Invite</button>`;
+      return `<div class="person-row${online ? "" : " is-offline"}">
+        <div class="person-main">${avatarHtml(f.avatar, f.displayName, colorFor(f.uid), 34)}
+          <div class="person-copy"><b>${escapeHtml(f.displayName)}</b></div>
+        </div>
+        <div class="person-end">${right}</div>
+      </div>`;
+    };
+    if (handoffInfo && entered) {
+      const msg = handoffInfo.mode === "no_key"
+        ? `Send link to <b>${escapeHtml(handoffInfo.name)}</b>`
+        : `<b>${escapeHtml(handoffInfo.name)}</b> is offline — invite queued`;
+      sections.push(`<div class="handoff-bar"><span class="handoff-text">${msg}</span><div class="handoff-actions"><button type="button" class="handoff-share" data-act="handoff-share">Send link</button><button type="button" class="handoff-copy" data-act="handoff-copy" aria-label="Copy invite link">${ICON_COPY}</button><button type="button" class="icon-ghost" data-act="handoff-close" style="width:28px;height:28px" aria-label="Dismiss">✕</button></div></div>`);
+    }
+    if (snap.online.length) {
+      sections.push(`<div class="social-group-label">Online</div>` + snap.online.map(f => friendRow(f, true)).join(""));
+    }
+    if (snap.offline.length) {
+      sections.push(`<div class="social-group-label">Offline</div>` + snap.offline.map(f => friendRow(f, false)).join(""));
+    }
+    if (!snap.requests.length && !snap.online.length && !snap.offline.length) {
+      sections.push(`<div class="social-empty">No friends yet.</div>`);
+    }
+    sections.push(`<form class="add-code-form" data-act="add-code-form"><input class="field" name="code" maxlength="9" placeholder="Enter friend code" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" aria-label="Friend code"><button type="submit">Add</button></form>`);
+    return sections.join("");
+  }
+  function renderList() {
+    const snap = socialSnap();
+    const hasSocial = !!authUser;
+    if (!entered) listTab = "friends";
+    else if (!hasSocial) listTab = "room";
+
+    const titleEl = $("listTitle");
+    if (listTab === "friends") {
+      titleEl.textContent = "Friends";
+    } else {
+      titleEl.innerHTML = `Room <span class="code">${escapeHtml(roomCode)}</span>`;
+    }
+
+    const segHtml = entered && hasSocial ? `<div class="seg list-seg" role="tablist" aria-label="Room and friends">
+      <button type="button" role="tab" data-tab="room" aria-selected="${listTab === "room"}">Room</button>
+      <button type="button" role="tab" data-tab="friends" aria-selected="${listTab === "friends"}">Friends${snap.requests.length ? '<i class="pending-dot" aria-hidden="true"></i>' : ""}</button>
+    </div>` : "";
+
+    const body = $("listBody");
+    if (listTab === "friends") {
+      body.innerHTML = segHtml + renderFriendsMarkup(snap);
+      return;
+    }
+
+    const rows = [...peers.values()].sort((a, b) => (a.dn || a.n).localeCompare(b.dn || b.n));
+    const now = Date.now();
+    const listHtml = rows.length ? rows.map(p => {
+      const dn = p.dn || p.n;
+      const d = p.live && meHasFix ? distTo(personPos(p)) : null;
+      const st = statusWithPeer(p);
+      const addBtn = st === "none"
+        ? `<button type="button" class="icon-ghost" data-act="add-friend" data-uid="${escapeHtml(p.uid)}" data-name="${escapeHtml(dn)}" aria-label="Add ${escapeHtml(dn)} as friend">${ICON_USER_PLUS}</button>`
+        : st === "outgoing"
+        ? `<button type="button" class="icon-ghost" disabled aria-label="Request sent">${ICON_CLOCK}</button>`
+        : "";
+      let reqBtn = "";
+      if (!p.live && !p.gone && p.uid && authUser && window.DriftRelay?.isEnabled?.()) {
+        const cooling = (reqCooldowns.get(p.uid) || 0) > now;
+        reqBtn = cooling
+          ? `<button type="button" class="row-pill" disabled>Requested</button>`
+          : `<button type="button" class="row-pill" data-act="request-loc" data-uid="${escapeHtml(p.uid)}" data-name="${escapeHtml(dn)}">Request</button>`;
+      }
+      const subHtml = p.live ? "" : `<span class="person-sub">${p.gone ? "Offline" : "View only"}</span>`;
+      const rightMeta = p.live && d !== null ? `<span class="n">${fm(d)}</span>` : "";
+      return `<div class="person-row${p.live ? "" : " is-offline"}">
+        <button type="button" class="person" data-id="${escapeHtml(p.id)}">
+          <span class="person-main">${avatarHtml(p.avatar, dn, p.color, 34)}
+            <span class="person-copy"><b>${escapeHtml(dn)}</b>${subHtml}</span>
+          </span>
+          ${rightMeta}
+        </button>
+        ${reqBtn}
+        ${addBtn}
+      </div>`;
+    }).join("") : '<div class="social-empty">Only you here.</div>';
+
+    const roomFooter = `<div class="room-actions">
+        <button type="button" class="room-invite-btn" data-act="room-invite">${ICON_SHARE}Invite</button>
+        <button type="button" class="room-copy-btn" data-act="room-copy" aria-label="Copy invite link">${ICON_COPY}</button>
+      </div>
+      <div class="sheet-divider"></div>
+      <button type="button" class="text-danger" data-act="leave-room">Leave room</button>`;
+
+    body.innerHTML = segHtml + listHtml + roomFooter;
+  }
+  async function handleSocialAction(e) {
+    const tabBtn = e.target.closest("[data-tab]");
+    if (tabBtn) {
+      listTab = tabBtn.dataset.tab;
+      renderList();
+      navigator.vibrate?.(8);
+      return true;
+    }
+    const actBtn = e.target.closest("[data-act]");
+    if (!actBtn) return false;
+    const act = actBtn.dataset.act;
+    if (act === "copy-own-code") {
+      const code = socialSnap().friendCode;
+      if (code) { await copyToClipboard(code); showToast("Code copied"); }
+      return true;
+    }
+    if (act === "room-copy") {
+      const invite = `${location.origin}${location.pathname}#room=${roomCode}${roomSecretB64 ? `&k=${roomSecretB64}` : ""}`;
+      await copyToClipboard(invite);
+      showToast("Invite link copied");
+      return true;
+    }
+    if (act === "room-invite") {
+      const invite = `${location.origin}${location.pathname}#room=${roomCode}${roomSecretB64 ? `&k=${roomSecretB64}` : ""}`;
+      if (navigator.share) {
+        try { await navigator.share({ title: "Join my Drift room", url: invite }); return true; }
+        catch (_) { return true; }
+      }
+      await copyToClipboard(invite);
+      showToast("Invite link copied");
+      return true;
+    }
+    if (act === "leave-room") {
+      leaveRoom();
+      return true;
+    }
+    if (act === "add-friend") {
+      const tUid = actBtn.dataset.uid, tName = actBtn.dataset.name || "Friend";
+      actBtn.disabled = true;
+      actBtn.innerHTML = ICON_CLOCK;
+      try {
+        await window.DriftSocial?.sendFriendRequest(tUid);
+        showToast(`Request sent to ${tName}`);
+        navigator.vibrate?.(8);
+      } catch (err) {
+        actBtn.disabled = false;
+        actBtn.innerHTML = ICON_USER_PLUS;
+        showToast(err.message || "Could not send request.", true);
+      }
+      return true;
+    }
+    if (act === "accept-req") {
+      try {
+        await window.DriftSocial?.acceptFriendRequest(actBtn.dataset.uid);
+        showToast("Friend added");
+        navigator.vibrate?.(8);
+      } catch (err) { showToast(err.message || "Could not accept request.", true); }
+      return true;
+    }
+    if (act === "decline-req") {
+      try { await window.DriftSocial?.removeFriendship(actBtn.dataset.uid); }
+      catch (err) { showToast(err.message || "Could not decline request.", true); }
+      return true;
+    }
+    if (act === "handoff-share") {
+      const url = currentInviteUrl();
+      if (navigator.share) {
+        try { await navigator.share({ title: "Join my Drift room", url }); return true; }
+        catch (_) { return true; }
+      }
+      await copyToClipboard(url);
+      showToast("Invite link copied");
+      return true;
+    }
+    if (act === "handoff-copy") {
+      await copyToClipboard(currentInviteUrl());
+      showToast("Invite link copied");
+      return true;
+    }
+    if (act === "handoff-close") {
+      handoffInfo = null;
+      renderList();
+      return true;
+    }
+    if (act === "request-loc") {
+      const tUid = actBtn.dataset.uid, tName = actBtn.dataset.name || "Friend";
+      if ((reqCooldowns.get(tUid) || 0) > Date.now()) return true;
+      actBtn.disabled = true;
+      actBtn.textContent = "Requested";
+      reqCooldowns.set(tUid, Date.now() + 60000);
+      const ok = await window.DriftRelay?.sendLocationRequest?.({ toUid: tUid });
+      if (ok) {
+        showToast(`Requested ${tName}'s location`);
+        navigator.vibrate?.(8);
+        setTimeout(() => { if (!$("list").hidden && !isTypingIn($("list"))) renderList(); }, 60100);
+      } else {
+        reqCooldowns.delete(tUid);
+        actBtn.disabled = false;
+        actBtn.textContent = "Request";
+        showToast("Could not send request", true);
+      }
+      return true;
+    }
+    if (act === "invite") {
+      const tUid = actBtn.dataset.uid, tName = actBtn.dataset.name || "Friend";
+      actBtn.disabled = true;
+      actBtn.textContent = "…";
+      try {
+        let createdRoom = false;
+        if (!entered) {
+          const newCode = genRoomCode();
+          const newSecret = genRoomSecretB64();
+          const key = await deriveRoomKey(newSecret, newCode);
+          roomCode = newCode; roomSecretB64 = newSecret; roomSecretCode = newCode; roomCryptoKey = key; roomEpoch++;
+          localStorage.setItem("drift:name", myName);
+          localStorage.setItem("drift:room", roomCode);
+          localStorage.setItem("drift:roomkey", newSecret);
+          $("roomCode").value = "";
+          try { history.replaceState(null, "", `#room=${roomCode}&k=${newSecret}`); } catch (_) { }
+          connectWS();
+          enterApp();
+          prec = 2; syncSeg(); clock();
+          ensureWatch();
+          createdRoom = true;
+        }
+        const res = await window.DriftSocial.sendRoomInvite(tUid, roomCode, roomSecretB64);
+        if (res?.status === "no_key") {
+          handoffInfo = { name: tName, mode: "no_key" };
+          openList("friends");
+          showToast(createdRoom ? `Created ${roomCode} · share link manually` : `Share link with ${tName}`);
+        } else {
+          sentInvites.add(tUid);
+          if (!res?.online) {
+            handoffInfo = { name: tName, mode: "offline" };
+            openList("friends");
+            showToast(createdRoom ? `Created ${roomCode} · ${tName} is offline` : `${tName} is offline — invite queued`);
+          } else {
+            handoffInfo = null;
+            if (createdRoom) closeSheet();
+            showToast(createdRoom ? `Created ${roomCode} · Invited ${tName}` : `Invited ${tName}`);
+          }
+        }
+        navigator.vibrate?.(8);
+      } catch (err) {
+        showToast(err.message || "Could not send invite.", true);
+      }
+      renderSocialChrome();
+      return true;
+    }
+    return false;
+  }
+  async function handleAddCodeSubmit(e) {
+    const form = e.target.closest("[data-act=add-code-form]");
+    if (!form) return;
+    e.preventDefault();
+    const input = form.querySelector("input[name=code]");
+    const btn = form.querySelector("button[type=submit]");
+    const val = (input?.value || "").trim();
+    if (!val) { input?.focus(); return; }
+    btn.disabled = true;
+    try {
+      const res = await window.DriftSocial.addByFriendCode(val);
+      showToast(res.status === "accepted" ? `Added ${res.name}` : `Request sent to ${res.name}`);
+      navigator.vibrate?.(8);
+      renderList();
+    } catch (err) {
+      btn.disabled = false;
+      showToast(err.message || "Could not add friend.", true);
+    }
+  }
+  $("list").addEventListener("click", async e => {
+    if (await handleSocialAction(e)) return;
     const btn = e.target.closest(".person");
     if (!btn) return;
     const p = peers.get(btn.dataset.id);
     if (p?.live) pick(p);
-    else showToast(`${p?.dn || p?.n || "They"} ${p ? "is" : "are"} not sharing location right now.`);
+    else showToast(`${p?.dn || p?.n || "They"} ${p ? "is" : "are"} not sharing.`);
   });
-  function pick(p) {
-    sel = p; meet = null; follow = false;
-    $("follow").textContent = "Follow";
-    const q = personPos(p);
-    map?.easeTo({ center: ll(q.x, q.y), zoom: Math.max(map.getZoom(), 15.5), duration: calm ? 0 : 500 });
-    $("card").hidden = false; $("list").hidden = true;
-    $("who").setAttribute("aria-expanded", "false");
-    if (p.ll) elDirs.href = `https://www.google.com/maps/dir/?api=1&destination=${p.ll[1]},${p.ll[0]}`;
+  $("list").addEventListener("submit", handleAddCodeSubmit);
+  function pick(p, opts = {}) {
+    sel = p;
+    if (opts.frame === "guide") frameGuide(p);
+    else {
+      const q = personPos(p);
+      map?.easeTo({ center: ll(q.x, q.y), zoom: Math.max(map.getZoom(), 15.5), duration: calm ? 0 : 500 });
+    }
+    $("card").hidden = false;
+    closeSheet();
+    syncDock();
+    syncGuideButton();
+    syncGuidePill();
+    if (p.ll) elDirs.href = `https://www.google.com/maps/search/?api=1&query=${p.ll[1]},${p.ll[0]}`;
     elDirs.hidden = false;
     dirty = true;
     navigator.vibrate?.(8);
   }
-  $("who").onclick = () => {
-    const l = $("list");
-    l.hidden = !l.hidden;
-    $("who").setAttribute("aria-expanded", String(!l.hidden));
-    if (!l.hidden) renderList();
-  };
+  function openList(tab) {
+    if (tab) listTab = tab;
+    else if (!entered) listTab = "friends";
+    $("sheet").hidden = true;
+    $("profileSheet").hidden = true;
+    $("avatarMenu").hidden = true;
+    renderList();
+    $("scrim").hidden = false;
+    $("list").hidden = false;
+    $("who").setAttribute("aria-expanded", "true");
+  }
+  $("who").onclick = () => openList("room");
+  $("listShut").onclick = closeSheet;
 
   // ----- dock / sheet controls -----
-  $("x").onclick = () => { sel = null; meet = null; follow = false; $("card").hidden = true; elDirs.hidden = true; $("follow").textContent = "Follow"; dirty = true; };
-  $("meet").onclick = () => {
-    if (!sel?.live || !map) return;
-    if (!meHasFix) { showToast("Locating you…", true); return; }
-    const q = personPos(sel);
-    follow = false; $("follow").textContent = "Follow";
-    meet = { x: (q.x + me.x) / 2, y: (q.y + me.y) / 2 };
-    map.fitBounds(new maplibregl.LngLatBounds().extend(ll(me.x, me.y)).extend(ll(q.x, q.y)),
-      { padding: { top: 120, bottom: 320, left: 60, right: 60 }, pitch: 45, maxZoom: 16.5 });
+  $("x").onclick = () => { sel = null; $("card").hidden = true; elDirs.hidden = true; syncDock(); syncGuidePill(); dirty = true; };
+  elGuide.onclick = () => {
+    if (!sel?.live) return;
+    if (guidedId === sel.id) {
+      guidedId = null;
+    } else {
+      guidedId = sel.id;
+      frameGuide(sel);
+    }
+    syncGuideButton();
+    syncGuidePill();
     dirty = true;
+    navigator.vibrate?.(8);
   };
-  $("follow").onclick = e => { follow = !follow; e.currentTarget.textContent = follow ? "Following" : "Follow"; dirty = true; };
+  $("guidePillMain").onclick = () => {
+    const gp = getGuidedPeer();
+    if (gp) pick(gp, { frame: "guide" });
+  };
+  $("guideClear").onclick = () => {
+    guidedId = null;
+    syncGuideButton();
+    syncGuidePill();
+    dirty = true;
+    navigator.vibrate?.(8);
+  };
 
   $("north").onclick = () => map?.easeTo({ bearing: 0, duration: calm ? 0 : 450 });
   $("tilt").onclick = e => {
     if (!map) return;
     const flat = map.getPitch() > 5;
     map.easeTo({ pitch: flat ? 0 : 58, duration: calm ? 0 : 450 });
-    e.currentTarget.textContent = flat ? "3D" : "2D";
-  };
-  $("style").onclick = () => {
-    document.body.dataset.m = M[mi = (mi + 1) % 3];
-    const tc = document.querySelector('meta[name="theme-color"]');
-    if (tc) tc.content = { fiord: "#080e1b", obsidian: "#0d0e11", daylight: "#e8e6e1" }[M[mi]];
-    map?.setStyle(style());
-    dirty = true;
+    e.currentTarget.setAttribute("aria-pressed", String(!flat));
   };
   $("me").onclick = () => {
-    follow = false; $("follow").textContent = "Follow";
     if (meHasFix) map?.easeTo({ center: ll(me.x, me.y), zoom: 16, duration: calm ? 0 : 1000 });
     else if (entered && navigator.geolocation) {
       showToast("Locating you…");
       navigator.geolocation.getCurrentPosition(p => { updateMe(p.coords); map?.easeTo({ center: ll(me.x, me.y), zoom: 16, duration: calm ? 0 : 1000 }); },
         err => showToast("Could not locate you: " + err.message, true), { enableHighAccuracy: true, timeout: 8000 });
-    } else showToast("Join a room first, then locate yourself.");
+    }
   };
 
   const seg = (id, f) => [...$(id).children].forEach((b, i) => b.onclick = () => {
@@ -1081,18 +2114,14 @@
     f(i, b); navigator.vibrate?.(8);
   });
   seg("seg", i => {
-    prec = i; dirty = true;
+    prec = i; lastPrec = i; dirty = true;
     if (!entered) return;
-    if (i === 2) pauseSharing(); // Hidden = pause sending; the session timer keeps running
-    else if (!sharing) startSharing({ reset: false }); // resume within the session, else fresh session
-    else sendNow();
+    if (sharing) sendNow();
     updateSheetInfo();
   });
   seg("dur", (i, b) => {
     durSec = +b.dataset.s;
     if (!entered) return;
-    // Duration changes never silently start sharing or flip precision —
-    // they only reset the session clock (if one exists). Start is explicit.
     if (shareDeadline) {
       shareDeadline = durSec === 0 ? Infinity : Date.now() + durSec * 1000;
       warned300 = warned60 = false;
@@ -1101,44 +2130,218 @@
     if (sharing) sendNow();
   });
 
+  function isProfileDirty() {
+    const nextName = $("profileNameInput").value.trim().slice(0, 40);
+    return !!nextName && (nextName !== myName || draftAvatar !== myAvatar || draftAvatarMode !== myAvatarMode);
+  }
+  function updateProfileSheetPreview() {
+    const nm = ($("profileNameInput").value.trim() || myName || authUser?.displayName || "Your name");
+    $("profileEmail").textContent = authUser?.email || (authConfigured ? "Signed in with Google" : "Local profile");
+    renderAvatarEl($("profileAvatarPreview"), draftAvatar, nm, myColor());
+    $("resetAvatarBtn").hidden = !isSafeAvatarUrl(authUser?.photoURL);
+    for (const btn of $("avatarMenu").querySelectorAll("button[data-mode]")) {
+      btn.dataset.active = String(btn.dataset.mode === draftAvatarMode);
+    }
+    $("saveProfile").disabled = !isProfileDirty();
+  }
   function openSheet() {
-    $("msg").textContent = "";
-    $("copyLabel").textContent = "Copy invite link";
+    $("profileSheet").hidden = true;
+    $("list").hidden = true;
+    $("avatarMenu").hidden = true;
+    $("profileBtn").setAttribute("aria-expanded", "false");
+    $("who").setAttribute("aria-expanded", "false");
     $("scrim").hidden = false;
     $("sheet").hidden = false;
     updateSheetInfo();
   }
+  function openProfileSheet() {
+    $("sheet").hidden = true;
+    $("list").hidden = true;
+    $("avatarMenu").hidden = true;
+    $("profileAvatarBtn").setAttribute("aria-expanded", "false");
+    $("who").setAttribute("aria-expanded", "false");
+    draftAvatar = myAvatar;
+    draftAvatarMode = myAvatarMode;
+    $("profileNameInput").value = myName;
+    $("avatarFile").value = "";
+    updateProfileSheetPreview();
+    renderSocialChrome();
+    $("scrim").hidden = false;
+    $("profileSheet").hidden = false;
+    $("profileBtn").setAttribute("aria-expanded", "true");
+  }
   function closeSheet() {
     $("sheet").hidden = true;
+    $("profileSheet").hidden = true;
+    $("list").hidden = true;
+    $("avatarMenu").hidden = true;
+    $("profileAvatarBtn").setAttribute("aria-expanded", "false");
+    $("profileBtn").setAttribute("aria-expanded", "false");
+    $("who").setAttribute("aria-expanded", "false");
     $("scrim").hidden = true;
   }
-  $("share").onclick = openSheet;
-  $("shut").onclick = closeSheet;
-  $("scrim").onclick = closeSheet;
-  document.addEventListener("keydown", e => { if (e.key === "Escape" && !$("sheet").hidden) closeSheet(); });
-  $("startBtn").onclick = () => {
-    if (prec === 2) { prec = 0; syncSeg(); }
+  $("livePill").onclick = openSheet;
+  $("shareOffBtn").onclick = () => {
+    prec = lastPrec;
+    syncSeg();
     startSharing({ reset: false });
     dirty = true;
   };
-  $("end").onclick = () => { stopSharing(false); $("msg").textContent = "Sharing ended. Tap \"Start sharing\" to share again."; showToast("Location sharing stopped."); };
-  let copyLabelTimer = null;
-  $("copy").onclick = async () => {
-    const invite = `${location.origin}${location.pathname}#room=${roomCode}${roomSecretB64 ? `&k=${roomSecretB64}` : ""}`;
-    await copyToClipboard(invite);
-    $("msg").textContent = invite;
-    showToast("Invite link copied!");
-    $("copyLabel").textContent = "Copied!";
-    clearTimeout(copyLabelTimer);
-    copyLabelTimer = setTimeout(() => { $("copyLabel").textContent = "Copy invite link"; }, 1800);
+  $("shut").onclick = closeSheet;
+  $("profileBtn").onclick = openProfileSheet;
+  $("accountBar").onclick = openProfileSheet;
+  $("profileShut").onclick = closeSheet;
+  $("askFriendsBtn").onclick = () => openList("friends");
+  $("profileAvatarBtn").onclick = e => {
+    e.stopPropagation();
+    const menu = $("avatarMenu");
+    menu.hidden = !menu.hidden;
+    $("profileAvatarBtn").setAttribute("aria-expanded", String(!menu.hidden));
   };
-  if (navigator.share) $("nativeShare").hidden = false;
-  $("nativeShare").onclick = async () => {
-    const invite = `${location.origin}${location.pathname}#room=${roomCode}${roomSecretB64 ? `&k=${roomSecretB64}` : ""}`;
-    try { await navigator.share({ title: "Join my Drift room", url: invite }); }
-    catch (_) { /* user dismissed the sheet */ }
+  $("profileSheet").addEventListener("click", e => {
+    if (!$("avatarMenu").hidden && !e.target.closest("#avatarMenu") && !e.target.closest("#profileAvatarBtn")) {
+      $("avatarMenu").hidden = true;
+      $("profileAvatarBtn").setAttribute("aria-expanded", "false");
+    }
+  });
+  $("profileFriendCode").onclick = async () => {
+    const code = socialSnap().friendCode;
+    if (!code) return;
+    await copyToClipboard(code);
+    showToast("Code copied");
   };
-  function leaveRoom() {
+  $("inviteDecline").onclick = () => {
+    if (!activeInvite) return;
+    window.DriftSocial?.respondToInvite(activeInvite.id, "declined");
+  };
+  $("inviteJoin").onclick = async () => {
+    const inv = activeInvite;
+    if (!inv) return;
+    if (entered && sharing && roomCode !== inv.roomCode && switchConfirmId !== inv.id) {
+      switchConfirmId = inv.id;
+      $("inviteJoin").textContent = "Switch?";
+      return;
+    }
+    const oldRoom = entered ? roomCode : "";
+    await window.DriftSocial?.respondToInvite(inv.id, "accepted");
+    if (entered && roomCode === inv.roomCode) { showToast(`Already in ${inv.roomCode}`); return; }
+    if (entered) leaveRoom({ silent: true });
+    let key;
+    try { key = await deriveRoomKey(inv.roomSecret, inv.roomCode); }
+    catch (_) { showToast("Could not decrypt room key.", true); return; }
+    roomCode = inv.roomCode; roomSecretB64 = inv.roomSecret; roomSecretCode = roomCode; roomCryptoKey = key; roomEpoch++;
+    localStorage.setItem("drift:name", myName);
+    localStorage.setItem("drift:room", roomCode);
+    localStorage.setItem("drift:roomkey", inv.roomSecret);
+    $("roomCode").value = roomCode;
+    try { history.replaceState(null, "", `#room=${roomCode}&k=${inv.roomSecret}`); } catch (_) { }
+    connectWS();
+    enterApp();
+    prec = 2; syncSeg(); clock();
+    ensureWatch();
+    showToast(oldRoom ? `Left ${oldRoom} · Joined ${roomCode}` : `Joined ${roomCode}`);
+  };
+  $("scrim").onclick = closeSheet;
+  document.addEventListener("keydown", e => {
+    if (e.key !== "Escape") return;
+    if (!$("noteComposer").hidden) {
+      closeNotePopover();
+    } else if (!$("avatarMenu").hidden) {
+      $("avatarMenu").hidden = true;
+      $("profileAvatarBtn").setAttribute("aria-expanded", "false");
+    } else if (!$("sheet").hidden || !$("profileSheet").hidden || !$("list").hidden) {
+      closeSheet();
+    }
+  });
+  $("profileNameInput").addEventListener("input", updateProfileSheetPreview);
+  $("uploadAvatarBtn").onclick = () => {
+    $("avatarMenu").hidden = true;
+    $("profileAvatarBtn").setAttribute("aria-expanded", "false");
+    $("avatarFile").click();
+  };
+  $("avatarFile").addEventListener("change", async e => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const dataUrl = await resizeAvatarFile(file);
+      draftAvatar = dataUrl;
+      draftAvatarMode = "custom";
+      updateProfileSheetPreview();
+    } catch (err) {
+      showToast(err.message || "Could not use that image.", true);
+    }
+  });
+  $("resetAvatarBtn").onclick = () => {
+    $("avatarMenu").hidden = true;
+    $("profileAvatarBtn").setAttribute("aria-expanded", "false");
+    if (!isSafeAvatarUrl(authUser?.photoURL)) return;
+    draftAvatar = authUser.photoURL;
+    draftAvatarMode = "google";
+    updateProfileSheetPreview();
+  };
+  $("initialsAvatarBtn").onclick = () => {
+    $("avatarMenu").hidden = true;
+    $("profileAvatarBtn").setAttribute("aria-expanded", "false");
+    draftAvatar = "";
+    draftAvatarMode = "initials";
+    updateProfileSheetPreview();
+  };
+  $("saveProfile").onclick = () => {
+    if (!isProfileDirty()) return;
+    const nextName = $("profileNameInput").value.trim().slice(0, 40);
+    if (!nextName) return;
+    myName = nextName;
+    myAvatar = draftAvatar;
+    myAvatarMode = draftAvatarMode;
+    localStorage.setItem("drift:name", myName);
+    $("yourName").value = myName;
+    saveStoredProfile(authUser?.uid || null, { name: myName, avatar: myAvatarMode === "custom" ? myAvatar : "", avatarMode: myAvatarMode });
+    if (authUser) {
+      window.DriftAuth?.updateDisplayName(myName);
+      window.DriftSocial?.saveProfile({ displayName: myName, avatar: myAvatar || null }).catch(() => { });
+    }
+    renderAuthUI();
+    renderSelfAvatars();
+    if (entered && wsOpen) sendWS({ type: "profile", name: myName, avatar: myAvatar || null });
+    dirty = true;
+    closeSheet();
+    showToast("Saved");
+  };
+  $("googleSignIn").onclick = async () => {
+    const btn = $("googleSignIn");
+    btn.disabled = true;
+    $("why").textContent = "";
+    try {
+      await window.DriftAuth?.signIn();
+    } catch (err) {
+      if (err?.message) { $("why").textContent = err.message; showToast(err.message, true); }
+    } finally {
+      if (!authUser) btn.disabled = false;
+    }
+  };
+  $("signOutBtn").onclick = async () => {
+    closeSheet();
+    if (entered) leaveRoom();
+    try {
+      await window.DriftAuth?.signOut();
+      showToast("Signed out");
+    } catch (err) {
+      showToast(err?.message || "Could not sign out.", true);
+    }
+  };
+  $("startBtn").onclick = () => {
+    prec = lastPrec;
+    syncSeg();
+    startSharing({ reset: false });
+    closeSheet();
+    dirty = true;
+  };
+  $("end").onclick = () => {
+    stopSharing(false);
+    closeSheet();
+    showToast("Sharing stopped");
+  };
+  function leaveRoom(opts = {}) {
     const wasRoom = roomCode;
     stopSharing(false);
     entered = false; sharing = false; shareDeadline = 0;
@@ -1151,21 +2354,35 @@
     clearTimeout(reconnectTimer);
     try { ws?.close(); } catch (_) { }
     ws = null; wsOpen = false;
+    window.DriftRelay?.disconnect?.();
+    window.DriftSocial?.cleanupSentInvites?.();
+    usingRtdb = false;
     stopWatch(); releaseWake();
     peers.clear();
-    sel = null; meet = null; follow = false;
-    $("card").hidden = true; elDirs.hidden = true; $("follow").textContent = "Follow";
-    $("sheet").hidden = true; $("scrim").hidden = true; $("list").hidden = true;
-    $("who").setAttribute("aria-expanded", "false");
+    sentInvites.clear();
+    reqCooldowns.clear();
+    handoffInfo = null;
+    myNote = ""; myNoteExp = 0; syncNoteUI();
+    closeNotePopover();
+    dismissLocationRequest();
+    sel = null; guidedId = null;
+    $("card").hidden = true; elDirs.hidden = true;
+    syncGuideButton();
+    syncGuidePill();
+    closeSheet();
     $("dock").hidden = true;
+    syncDock();
     X.clearRect(0, 0, W, H);
-    roomCode = ""; myName = "";
-    $("roomCode").value = ""; $("yourName").value = "";
+    roomCode = "";
+    if (!authUser) { myName = ""; $("yourName").value = ""; }
+    $("roomCode").value = "";
+    syncJoinBtn();
+    syncInviteLandingUI();
     $("ask").hidden = false;
     updateWho();
-    showToast(`Left room ${wasRoom}`);
+    renderSocialChrome();
+    if (!opts.silent) showToast(`Left ${wasRoom}`);
   }
-  $("leaveRoom").onclick = leaveRoom;
 
   // ----- lifecycle -----
   document.addEventListener("visibilitychange", () => {
@@ -1186,6 +2403,103 @@
   vv?.addEventListener("scroll", kbLift);
   kbLift();
 
+  applyTheme(themePref, { silent: true });
+  mqDark.addEventListener?.("change", () => { if (themePref === "auto") applyTheme("auto"); });
+  $("themeSeg").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-theme-pref]");
+    if (!btn) return;
+    applyTheme(btn.dataset.themePref);
+    navigator.vibrate?.(8);
+  });
+  // Request location banner handlers
+  $("reqBannerDismiss").onclick = dismissLocationRequest;
+  $("reqBannerShare").onclick = () => {
+    const cur = activeLocReq;
+    dismissLocationRequest();
+    if (!isSecureContext || !navigator.geolocation) { openSheet(); return; }
+    prec = lastPrec;
+    syncSeg();
+    startSharing({ reset: false });
+    if (cur?.id) window.DriftRelay?.clearLocationRequest?.(cur.id);
+    dirty = true;
+  };
+  // Status note composer handlers
+  $("sheetNoteBtn").onclick = openNotePopover;
+  $("sheetNoteClear").onclick = () => setMyNote("");
+  $("noteClose").onclick = closeNotePopover;
+  $("noteInput").addEventListener("input", () => {
+    syncNoteCounter();
+    syncNotePresets($("noteInput").value);
+  });
+  $("notePresets").addEventListener("click", e => {
+    const btn = e.target.closest(".note-preset");
+    if (!btn) return;
+    setMyNote(btn.dataset.note);
+  });
+  $("noteComposer").addEventListener("submit", e => {
+    e.preventDefault();
+    setMyNote($("noteInput").value);
+  });
+  $("noteClear").onclick = () => setMyNote("");
+  // First-time onboarding mode picker handlers
+  $("onboardThemeSeg").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-theme-pref]");
+    if (!btn) return;
+    applyTheme(btn.dataset.themePref);
+    for (const b of $("onboardThemeSeg").children) {
+      b.setAttribute("aria-pressed", String(b === btn));
+    }
+    navigator.vibrate?.(8);
+  });
+  $("onboardPrecSeg").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-prec]");
+    if (!btn) return;
+    const p = Number(btn.dataset.prec) === 1 ? 1 : 0;
+    previewPrec = p;
+    lastPrec = p;
+    localStorage.setItem("drift:defaultPrec", String(p));
+    for (const b of $("onboardPrecSeg").children) {
+      b.setAttribute("aria-pressed", String(b === btn));
+    }
+    $("onboardPrecHint").textContent = p === 1 ? "Approximate ~300 m zone" : "Exact pin on the map";
+    dirty = true;
+    navigator.vibrate?.(8);
+  });
+  $("onboardContinue").onclick = () => {
+    localStorage.setItem("drift_onboarded", "1");
+    previewPrec = null;
+    $("onboardSheet").hidden = true;
+    if (!entered) $("ask").hidden = false;
+    dirty = true;
+    navigator.vibrate?.(8);
+  };
+  syncNoteUI();
+  window.addEventListener("drift-auth", e => applyAuthState(e.detail));
+  window.addEventListener("drift-social", () => renderSocialChrome());
+  if (window.DriftAuth) applyAuthState({ configured: window.DriftAuth.configured, ready: window.DriftAuth.ready, user: window.DriftAuth.user });
+  else renderAuthUI();
+  renderSocialChrome();
   syncSeg(); clock();
   requestAnimationFrame(frame);
+
+  if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost" || location.hostname === "127.0.0.1")) {
+    const hadController = !!navigator.serviceWorker.controller;
+    let refreshing = false;
+    navigator.serviceWorker.addEventListener("controllerchange", () => {
+      if (hadController && !refreshing) {
+        refreshing = true;
+        location.reload();
+      }
+    });
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("/sw.js", { updateViaCache: "none" })
+        .then(reg => {
+          reg.update().catch(() => { });
+          document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "visible") reg.update().catch(() => { });
+          });
+        })
+        .catch(() => { });
+    });
+  }
 })();

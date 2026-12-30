@@ -3,3 +3,5 @@ node_modules/
 phone.jpg
 laptop.png
 *.log
+.firebase/
+firebase-debug.log*

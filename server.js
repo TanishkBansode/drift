@@ -22,7 +22,7 @@ const ROOT = __dirname;
 // Text responses are pre-compressed once at startup (memory-cached), so repeat
 // requests cost no CPU and transfer ~1/3 the bytes (app.js 51 KB -> ~17 KB).
 const FILES = new Map();
-for (const name of ["index.html", "app.js", "config.js", "manifest.json", "favicon.svg"]) {
+for (const name of ["index.html", "app.js", "auth.js", "social.js", "relay.js", "config.js", "sw.js", "manifest.json", "favicon.svg", "icon-180.png", "icon-192.png", "icon-512.png", "icon-maskable-512.png"]) {
   try {
     const data = fs.readFileSync(path.join(ROOT, name));
     const etag = `"${crypto.createHash("sha1").update(data).digest("hex").slice(0, 16)}"`;
@@ -31,7 +31,7 @@ for (const name of ["index.html", "app.js", "config.js", "manifest.json", "favic
     FILES.set("/" + name, { data, etag, gz, etagGz });
   } catch (_) { /* optional files may not exist */ }
 }
-const TYPES = { ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml" };
+const TYPES = { ".html": "text/html; charset=utf-8", ".js": "application/javascript; charset=utf-8", ".json": "application/json", ".svg": "image/svg+xml", ".png": "image/png" };
 
 const server = http.createServer((req, res) => {
   let urlPath;
@@ -63,6 +63,18 @@ const ROOM_RE = /^[A-Z0-9-]{2,12}$/;
 // iv(12) + ciphertext + GCM tag(16) of a ~90-byte payload, base64url:
 // ~160 chars. Headroom up to 1024 rejects anything that is not a location blob.
 const BLOB_RE = /^[A-Za-z0-9_-]{40,1024}$/;
+const DATA_AVATAR_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
+function sanitizeAvatar(raw) {
+  if (typeof raw !== "string" || !raw) return null;
+  if (raw.startsWith("data:")) {
+    return raw.length <= 16000 && DATA_AVATAR_RE.test(raw) ? raw : null;
+  }
+  if (raw.length > 512) return null;
+  try {
+    const u = new URL(raw);
+    return u.protocol === "https:" ? u.toString() : null;
+  } catch { return null; }
+}
 
 function broadcast(room, obj, exceptId) {
   const members = rooms.get(room);
@@ -80,7 +92,7 @@ function peersList(room) {
   if (!members) return [];
   // No coordinates here — only the last opaque encrypted blob, if any.
   return [...members.entries()].map(([id, p]) => ({
-    id, name: p.name, sharing: p.sharing, connected: p.connected,
+    id, uid: p.uid ?? null, name: p.name, avatar: p.avatar ?? null, sharing: p.sharing, connected: p.connected,
     loc: p.locBlob ?? null
   }));
 }
@@ -97,7 +109,7 @@ function removePeer(room, id, ws) {
   return true;
 }
 
-const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 16 * 1024 });
+const wss = new WebSocketServer({ server, path: "/ws", maxPayload: 32 * 1024 });
 
 // Dead-socket sweep: browsers can't send WS pings, so the server drives heartbeat.
 const heartbeat = setInterval(() => {
@@ -122,7 +134,9 @@ wss.on("connection", (ws) => {
     if (msg.type === "join") {
       const code = String(msg.room || "").trim().toUpperCase();
       const id = String(msg.id || "");
+      const uid = typeof msg.uid === "string" && /^[A-Za-z0-9_-]{1,64}$/.test(msg.uid) ? msg.uid : null;
       const name = String(msg.name || "Friend").trim().slice(0, 40) || "Friend";
+      const avatar = sanitizeAvatar(msg.avatar);
       if (!ROOM_RE.test(code) || !ID_RE.test(id)) return;
       // A second join on the same socket must leave the previous room first.
       if (room && clientId) removePeer(room, clientId, ws);
@@ -133,7 +147,7 @@ wss.on("connection", (ws) => {
         return;
       }
       room = code; clientId = id;
-      members.set(id, { ws, name, sharing: false, locBlob: null, connected: true, lastLocAt: 0 });
+      members.set(id, { ws, uid, name, avatar, sharing: false, locBlob: null, connected: true, lastLocAt: 0 });
       send(ws, { type: "peers", peers: peersList(room) });
       broadcast(room, { type: "peers", peers: peersList(room) }, id);
       return;
@@ -159,6 +173,12 @@ wss.on("connection", (ws) => {
       peer.sharing = false;
       peer.locBlob = null;
       broadcast(room, { type: "hide", id: clientId }, clientId);
+      broadcastPeers(room);
+    } else if (msg.type === "profile") {
+      if (typeof msg.name === "string") {
+        peer.name = msg.name.trim().slice(0, 40) || peer.name || "Friend";
+      }
+      if ("avatar" in msg) peer.avatar = sanitizeAvatar(msg.avatar);
       broadcastPeers(room);
     }
   });

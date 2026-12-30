@@ -1,8 +1,14 @@
 <!doctype html><html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
-<meta name="theme-color" content="#080e1b">
+<meta name="theme-color" content="#F8FAFC">
+<script>(function(){try{var p=localStorage.getItem("drift:theme")||"auto";var d=p==="dark"||(p==="auto"&&matchMedia("(prefers-color-scheme:dark)").matches);var t=d?"dark":"light";document.documentElement.dataset.theme=t;var m=document.querySelector('meta[name="theme-color"]');if(m)m.content=d?"#0F141B":"#F8FAFC";}catch(e){document.documentElement.dataset.theme="light";}})();</script>
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="apple-mobile-web-app-title" content="Drift">
 <title>Drift</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icon-180.png">
 <link rel="manifest" href="manifest.json">
 <meta name="description" content="Drift — live location sharing with friends in a private room, on a tilted 3D city map.">
 <link rel="preconnect" href="https://tiles.openfreemap.org">
@@ -12,176 +18,556 @@
 <link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;600;700&family=JetBrains+Mono:wght@500&display=swap" rel="stylesheet">
 <link href="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet"><script defer src="https://cdn.jsdelivr.net/npm/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
 <style>
-:root{--g:rgba(17,23,44,.78);--ink:#eef1ff;--dim:#98a2c6;--line:rgba(255,255,255,.12);--a:#ffb648;--ok:#5ee6b0;--danger:#ff7a9c;--focus:#ffb648;--ease:cubic-bezier(.22,1,.36,1);--shadow-chip:0 10px 28px rgba(2,6,18,.38),0 2px 8px rgba(2,6,18,.22);--shadow-sheet:0 28px 64px rgba(2,6,18,.48),0 6px 20px rgba(2,6,18,.28)}
-[data-m=obsidian]{--g:rgba(14,15,18,.82);--dim:#9aa0ab}
-[data-m=daylight]{--g:rgba(255,255,255,.84);--ink:#14182b;--dim:#4b5266;--line:rgba(20,24,43,.18);--ok:#047857;--danger:#be123c;--focus:#b45309;--shadow-chip:0 10px 28px rgba(20,24,43,.16),0 2px 8px rgba(20,24,43,.10);--shadow-sheet:0 28px 64px rgba(20,24,43,.20),0 6px 20px rgba(20,24,43,.12)}
-*{box-sizing:border-box;margin:0;padding:0}html,body{height:100%;height:100dvh;overflow:hidden;font-family:'Space Grotesk',system-ui,sans-serif;color:var(--ink);overscroll-behavior:none;line-height:1.45}
-#map,#c{position:fixed;inset:0;width:100%;height:100%}#c{pointer-events:none;touch-action:none}.maplibregl-ctrl-attrib{font-size:9px}.maplibregl-ctrl-top-left{top:calc(64px + env(safe-area-inset-top,0px))}
-button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}button:focus-visible,input:focus-visible{outline:none;box-shadow:0 0 0 2px var(--g),0 0 0 4.5px var(--focus)}
-button{transition:transform .12s ease,background .15s ease,border-color .18s ease,color .15s ease}
-button:active{transform:scale(.97)}
-button:disabled{opacity:.45;cursor:not-allowed;transform:none}
-.g{background:var(--g);border:1px solid var(--line);backdrop-filter:blur(18px) saturate(1.45);-webkit-backdrop-filter:blur(18px) saturate(1.45);box-shadow:var(--shadow-chip),inset 0 1px 0 rgba(255,255,255,.07)}
-[data-m=daylight] .g{box-shadow:var(--shadow-chip),inset 0 1px 0 rgba(255,255,255,.65)}
-#who{position:fixed;left:max(14px,env(safe-area-inset-left,0px));top:calc(14px + env(safe-area-inset-top,0px));border-radius:999px;padding:10px 16px;font-weight:700;min-height:44px}
-#who span{font-weight:400;color:var(--dim);margin-left:8px}
-#orbs{position:fixed;right:max(14px,env(safe-area-inset-right,0px));top:calc(14px + env(safe-area-inset-top,0px));display:grid;gap:10px}
-#orbs button{width:46px;height:46px;border-radius:50%;font-size:13px;font-weight:700}
-#dock,#sheet,#list,#ask{position:fixed;left:max(10px,env(safe-area-inset-left,0px));right:max(10px,env(safe-area-inset-right,0px));margin:auto;max-width:430px;border-radius:28px;padding:16px;box-shadow:var(--shadow-sheet),inset 0 1px 0 rgba(255,255,255,.07)}
-[data-m=daylight] #dock,[data-m=daylight] #sheet,[data-m=daylight] #ask,[data-m=daylight] #list{box-shadow:var(--shadow-sheet),inset 0 1px 0 rgba(255,255,255,.65)}
-#dock{bottom:calc(10px + env(safe-area-inset-bottom,0px))}
-#list{top:calc(68px + env(safe-area-inset-top,0px));max-height:min(64dvh,540px);overflow-y:auto;overscroll-behavior:contain}
-#sheet,#ask{bottom:calc(10px + env(safe-area-inset-bottom,0px));z-index:3;max-height:calc(100dvh - 76px - env(safe-area-inset-top,0px));overflow-y:auto;overscroll-behavior:contain}
-#sheet{padding:18px 16px 14px}
-#scrim{position:fixed;inset:0;z-index:2;background:rgba(4,8,20,.42);backdrop-filter:blur(2px);-webkit-backdrop-filter:blur(2px)}
-[data-m=daylight] #scrim{background:rgba(20,24,43,.28)}
-#ask{bottom:calc(10px + env(safe-area-inset-bottom,0px) + var(--kb,0px))}
+:root,[data-theme="light"]{
+  --g:rgba(255,255,255,.9);
+  --surface-2:rgba(17,24,39,.07);
+  --ink:#111827;
+  --dim:#4b5563;
+  --line:rgba(17,24,39,.12);
+  --primary:#111827;
+  --primary-ink:#ffffff;
+  --live:#16a34a;
+  --ok:#16a34a;
+  --danger:#dc2626;
+  --danger-bg:rgba(220,38,38,.09);
+  --danger-line:rgba(220,38,38,.24);
+  --follow-active-bg:rgba(59,130,246,.14);
+  --follow-active-ink:#2563eb;
+  --focus:#111827;
+  --ease:cubic-bezier(.22,1,.36,1);
+  --shadow-chip:0 10px 28px rgba(17,24,39,.14),0 2px 8px rgba(17,24,39,.08);
+  --shadow-sheet:0 28px 64px rgba(17,24,39,.18),0 6px 20px rgba(17,24,39,.10);
+}
+[data-theme="dark"]{
+  --g:rgba(20,24,31,.92);
+  --surface-2:#1e242e;
+  --ink:#f3f4f6;
+  --dim:#9ca3af;
+  --line:rgba(255,255,255,.08);
+  --primary:#f3f4f6;
+  --primary-ink:#111827;
+  --live:#16a34a;
+  --ok:#22c55e;
+  --danger:#f87171;
+  --danger-bg:rgba(239,68,68,.14);
+  --danger-line:rgba(239,68,68,.25);
+  --follow-active-bg:rgba(59,130,246,.16);
+  --follow-active-ink:#60a5fa;
+  --focus:#f3f4f6;
+  --shadow-chip:0 8px 24px rgba(0,0,0,.32);
+  --shadow-sheet:0 20px 52px rgba(0,0,0,.45);
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;height:100dvh;overflow:hidden;font-family:'Space Grotesk',system-ui,sans-serif;color:var(--ink);overscroll-behavior:none;line-height:1.45}
+#map,#c{position:fixed;inset:0;width:100%;height:100%}
+#c{pointer-events:none;touch-action:none}
+.maplibregl-ctrl-attrib{font-size:10px}
+.maplibregl-ctrl-bottom-left{bottom:calc(82px + env(safe-area-inset-bottom,0px));left:max(10px,env(safe-area-inset-left,0px))}
+.maplibregl-ctrl-attrib.maplibregl-compact{background:var(--g);border:1px solid var(--line);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px);box-shadow:var(--shadow-chip);color:var(--dim)}
+.maplibregl-ctrl-attrib a{color:var(--dim)}
+.maplibregl-ctrl-attrib-button{background-color:transparent!important}
+[data-theme="dark"] .maplibregl-ctrl-attrib-button{filter:invert(1) brightness(1.15)}
+button{font:inherit;color:inherit;background:none;border:0;cursor:pointer}
+button:focus-visible,input:focus-visible,a:focus-visible{outline:none;box-shadow:0 0 0 2px var(--g),0 0 0 4px var(--focus)}
+button,a.go,a.alt{transition:transform .12s ease,background .15s ease,border-color .18s ease,color .15s ease,filter .15s ease,opacity .15s ease}
+button:active,a.go:active,a.alt:active{transform:scale(.97)}
+button:disabled{opacity:.42;cursor:not-allowed;transform:none}
+.g{background:var(--g);border:1px solid var(--line);backdrop-filter:blur(12px) saturate(1.3);-webkit-backdrop-filter:blur(12px) saturate(1.3);box-shadow:var(--shadow-chip)}
+[data-theme="light"] .g{box-shadow:var(--shadow-chip),inset 0 1px 0 rgba(255,255,255,.65)}
 [hidden]{display:none!important}
 .row{display:flex;gap:8px;align-items:center;justify-content:space-between}
-b.t{font-size:23px;line-height:1.15;letter-spacing:-.025em}small{color:var(--dim);font-size:13px}
+b.t{font-size:21px;line-height:1.15;letter-spacing:-.025em}
+small{color:var(--dim);font-size:13px}
 .n{font-family:'JetBrains Mono',monospace;font-variant-numeric:tabular-nums}
-.seg{display:flex;flex:1;background:var(--line);border-radius:22px;padding:3px}
-.seg button{flex:1;min-height:44px;padding:10px 2px;border-radius:19px;font-size:13px;transition:background .18s ease,color .18s ease}
-.seg [aria-pressed=true]{background:var(--ink);color:#141a30;font-weight:700}
-[data-m=daylight] .seg [aria-pressed=true]{color:#fff}
-.go{background:var(--a);color:#1b1204;border-radius:22px;padding:12px 16px;font-weight:700;min-height:48px}
-.alt{background:var(--line);border-radius:22px;padding:12px 16px;min-height:48px}
-.go:hover{filter:brightness(1.06)}
-#x,#shut{width:44px;height:44px;padding:0;display:grid;place-items:center;flex:none}
-#shut{border-radius:50%;font-size:16px;color:var(--dim)}
-#shut:hover{color:var(--ink);background:var(--line)}
-#share{min-width:88px;text-align:center}
-#why{color:var(--dim);font-size:15px;line-height:1.55}
-#stats{color:var(--dim);font-size:14px}
-#list button{display:flex;width:100%;justify-content:space-between;padding:11px 10px;border-radius:16px}
-#list button:active{background:var(--line)}
-#msg{word-break:break-all;font-family:'JetBrains Mono',monospace;font-size:11px;line-height:1.5;color:var(--dim);background:rgba(0,0,0,.18);border:1px solid var(--line);border-radius:12px;padding:8px 10px;margin-top:8px;max-height:70px;overflow-y:auto;user-select:all}
-[data-m=daylight] #msg{background:rgba(20,24,43,.05)}
-#msg:empty{display:none}
-#roomCode{font-family:'JetBrains Mono',monospace;letter-spacing:.08em}
-.sheet-heading{min-width:0}
-.sheet-sub{display:flex;align-items:center;gap:5px;margin-top:4px;font-size:12.5px;color:var(--dim);min-width:0}
-.sheet-sub svg{flex:none;opacity:.8}
-.sheet-sub span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-#sheetRoom{font-weight:600;color:var(--ink);letter-spacing:.05em}
-.status{margin-top:14px;padding:12px 14px;border-radius:18px;background:rgba(255,255,255,.045);border:1px solid var(--line);display:grid;gap:9px}
-[data-m=daylight] .status{background:rgba(20,24,43,.035)}
-.status-main{display:flex;gap:10px;align-items:flex-start}
-.status-dot{flex:none;width:9px;height:9px;margin-top:5px;border-radius:50%;background:var(--dim);box-shadow:0 0 0 4px rgba(152,162,198,.14)}
-.status[data-state=live] .status-dot{background:var(--ok);box-shadow:0 0 0 4px color-mix(in srgb,var(--ok) 18%,transparent)}
-.status[data-state=paused] .status-dot{background:var(--a);box-shadow:0 0 0 4px rgba(255,182,72,.16)}
-.status-copy{flex:1;min-width:0}
-.status-line{display:flex;align-items:center;justify-content:space-between;gap:8px}
-#statusTitle{font-size:15px;font-weight:700;letter-spacing:-.01em}
-.badge{flex:none;font-size:10.5px;font-weight:700;letter-spacing:.06em;text-transform:uppercase;padding:3px 8px;border-radius:999px;background:rgba(255,255,255,.09);color:var(--dim)}
-.badge[data-prec="0"]{background:color-mix(in srgb,var(--ok) 14%,transparent);color:var(--ok)}
-.badge[data-prec="1"]{background:rgba(111,211,255,.14);color:#6fd3ff}
-[data-m=daylight] .badge[data-prec="1"]{color:#0369a1}
-.badge[data-prec="2"]{background:rgba(255,255,255,.07);color:var(--dim)}
-[data-m=daylight] .badge[data-prec="2"]{background:rgba(20,24,43,.07)}
-.status-meta{margin-top:2px;font-size:12.5px;color:var(--dim);line-height:1.4}
-.status-people{font-size:12px;color:var(--dim);border-top:1px solid var(--line);padding-top:8px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.section-label{font-size:11px;font-weight:600;letter-spacing:.08em;text-transform:uppercase;color:var(--dim);margin:16px 2px 8px}
-.sheet-actions{display:flex;gap:8px;margin-top:12px}
-.sheet-actions button{flex:1;min-height:48px}
-#end{background:color-mix(in srgb,var(--danger) 12%,transparent);border:1px solid color-mix(in srgb,var(--danger) 34%,transparent);color:var(--danger);border-radius:22px;padding:12px 16px;font-weight:600}
-#end:hover{background:color-mix(in srgb,var(--danger) 18%,transparent)}
-.hint{margin:9px 2px 0;font-size:12px;line-height:1.45;color:var(--dim)}
-.sheet-divider{height:1px;background:var(--line);margin:16px 0 14px}
-.sheet-divider + .section-label{margin-top:0}
-.invite-row{display:flex;gap:8px}
-.invite-row button{flex:1;display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:46px;padding:10px 12px;font-size:13.5px;font-weight:600;border-radius:16px;background:rgba(255,255,255,.07);border:1px solid var(--line)}
-.invite-row button:hover{background:rgba(255,255,255,.12)}
-[data-m=daylight] .invite-row button{background:rgba(20,24,43,.045)}
-[data-m=daylight] .invite-row button:hover{background:rgba(20,24,43,.09)}
-#leaveRoom{width:100%;min-height:44px;border-radius:14px;font-size:13.5px;font-weight:600;color:var(--danger);display:flex;align-items:center;justify-content:center;gap:7px}
-#leaveRoom:hover{background:color-mix(in srgb,var(--danger) 10%,transparent)}
-.field{width:100%;background:rgba(8,14,27,.55);border:1px solid var(--line);border-radius:14px;padding:12px 14px;color:var(--ink);font:inherit;font-size:16px;transition:border-color .18s ease}
-.field:focus{border-color:color-mix(in srgb,var(--a) 60%,transparent)}
-[data-m=daylight] .field{background:rgba(255,255,255,.88);border-color:rgba(20,24,43,.22)}
+.code{font-family:'JetBrains Mono',monospace;letter-spacing:.06em;font-variant-numeric:tabular-nums}
+
+/* Top bar */
+#topLeft{position:fixed;left:max(14px,env(safe-area-inset-left,0px));top:calc(14px + env(safe-area-inset-top,0px));display:flex;align-items:center;gap:8px;z-index:1;max-width:calc(100vw - 82px)}
+#who{border-radius:999px;padding:10px 16px;font-weight:700;min-height:44px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;position:relative;display:inline-flex;align-items:center;gap:8px}
+#whoCount{font-weight:500;color:var(--dim);font-size:13px}
+.pending-dot{width:6px;height:6px;border-radius:50%;background:var(--primary);display:inline-block;flex:none}
+#whoDot{position:absolute;top:7px;right:8px;box-shadow:0 0 0 2px var(--g)}
+#profileBtn{width:44px;height:44px;border-radius:50%;padding:0;overflow:hidden;display:grid;place-items:center;flex:none;position:relative}
+#profileBtn:hover{border-color:color-mix(in srgb,var(--ink) 35%,transparent)}
+.avatar-fill{width:100%;height:100%;display:grid;place-items:center;font-weight:700;color:#111827;font-size:15px;position:relative;overflow:hidden;border-radius:50%;user-select:none}
+.avatar-fill img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;display:block}
+
+/* Right map controls (max 3: Compass when rotated, 2D/3D, Recenter) */
+#orbs{position:fixed;right:max(14px,env(safe-area-inset-right,0px));top:calc(14px + env(safe-area-inset-top,0px));display:grid;gap:10px;z-index:1}
+#orbs button{width:44px;height:44px;border-radius:50%;display:grid;place-items:center;color:var(--ink)}
+#orbs button:hover{border-color:color-mix(in srgb,var(--ink) 30%,transparent)}
+#tilt[aria-pressed=false]{color:var(--dim)}
+
+/* Shared sheet/card geometry (unified bottom-sheet pattern) */
+#dock,#sheet,#profileSheet,#list,#ask{
+  position:fixed;
+  left:max(10px,env(safe-area-inset-left,0px));
+  right:max(10px,env(safe-area-inset-right,0px));
+  margin:auto;
+  max-width:430px;
+  border-radius:26px;
+  padding:16px;
+  box-shadow:var(--shadow-sheet),inset 0 1px 0 rgba(255,255,255,.07);
+}
+[data-theme="light"] #dock,[data-theme="light"] #sheet,[data-theme="light"] #profileSheet,[data-theme="light"] #list,[data-theme="light"] #ask{
+  box-shadow:var(--shadow-sheet),inset 0 1px 0 rgba(255,255,255,.65);
+}
+#dock{bottom:calc(10px + env(safe-area-inset-bottom,0px));padding:10px}
+#dock.has-card{padding:14px 12px 10px}
+#sheet,#profileSheet,#list,#ask{
+  bottom:calc(10px + env(safe-area-inset-bottom,0px));
+  z-index:3;
+  max-height:calc(100dvh - 76px - env(safe-area-inset-top,0px));
+  overflow-y:auto;
+  overscroll-behavior:contain;
+  padding:18px 16px 14px;
+}
+#ask{z-index:2;bottom:calc(10px + env(safe-area-inset-bottom,0px) + var(--kb,0px))}
+#scrim{position:fixed;inset:0;z-index:2;background:rgba(17,24,39,.24);backdrop-filter:blur(2px);-webkit-backdrop-filter:blur(2px)}
+[data-theme="dark"] #scrim{background:rgba(0,0,0,.52)}
+
+/* Controls */
+.seg{display:flex;flex:1;background:var(--surface-2);border-radius:20px;padding:3px}
+.seg button{flex:1;min-height:40px;padding:8px 4px;border-radius:17px;font-size:13.5px;font-weight:500;color:var(--dim);display:inline-flex;align-items:center;justify-content:center;gap:6px;white-space:nowrap}
+.seg [aria-pressed=true],.seg [aria-selected=true]{background:var(--primary);color:var(--primary-ink);font-weight:600}
+.go{background:var(--primary);color:var(--primary-ink);border-radius:20px;padding:11px 16px;font-weight:600;min-height:46px;font-size:14.5px}
+.go:hover{filter:brightness(.94)}
+[data-theme="light"] .go:hover{background:#1f2937;filter:none}
+.alt{background:var(--surface-2);color:var(--ink);border:1px solid var(--line);border-radius:20px;padding:11px 16px;font-weight:500;min-height:46px;font-size:14.5px}
+.alt:hover{filter:brightness(1.06)}
+[data-theme="light"] .alt:hover{background:rgba(17,24,39,.12);filter:none}
+.live-pill{background:var(--live);color:#fff;border-radius:20px;padding:0 16px;min-height:46px;font-weight:600;font-size:14px;display:inline-flex;align-items:center;justify-content:center;gap:7px;white-space:nowrap;flex:none}
+.live-pill:hover{filter:brightness(1.06)}
+.live-dot{width:7px;height:7px;border-radius:50%;background:#fff;flex:none}
+#shareOffBtn{width:100%}
+.dock-row{display:flex;gap:8px;align-items:center}
+
+/* Peer card (replaces dock when a person is selected) */
+.card-head{display:flex;align-items:center;gap:10px;min-width:0}
+.card-avatar{width:36px;height:36px;border-radius:50%;overflow:hidden;flex:none;border:1.5px solid var(--line)}
+.card-copy{flex:1;min-width:0}
+.card-copy b.t{display:block;font-size:18px;line-height:1.2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#stats{color:var(--dim);font-size:13px;line-height:1.3;margin:2px 0 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.card-actions{display:flex;gap:8px;margin-top:12px}
+.card-actions>a,.card-actions>button{flex:1;display:inline-flex;align-items:center;justify-content:center;gap:7px;text-decoration:none;font-size:14px;font-weight:600;min-height:44px;white-space:nowrap;border-radius:18px}
+#guidePill{position:fixed;bottom:calc(84px + env(safe-area-inset-bottom,0px));left:50%;transform:translateX(-50%);z-index:2;border-radius:999px;padding:4px 4px 4px 6px;display:flex;align-items:center;gap:4px;max-width:calc(100vw - 104px)}
+.guide-pill-main{display:inline-flex;align-items:center;gap:8px;min-width:0;padding:2px 6px 2px 2px;border-radius:999px;font-size:13.5px;font-weight:600;color:var(--ink)}
+.guide-pill-main:hover{background:var(--surface-2)}
+.guide-avatar{width:24px;height:24px;border-radius:50%;overflow:hidden;flex:none;border:1px solid var(--line)}
+.guide-avatar .avatar-fill{font-size:11px}
+#guideText{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#guideText .n{font-size:12.5px;font-weight:500;color:var(--dim)}
+.guide-clear{width:28px;height:28px;border-radius:50%;display:grid;place-items:center;font-size:12px;color:var(--dim);flex:none}
+.guide-clear:hover{color:var(--ink);background:var(--surface-2)}
+#guide{background:var(--surface-2);color:var(--ink);border:1px solid var(--line)}
+#guide[aria-pressed=true]{background:var(--follow-active-bg);color:var(--follow-active-ink);border-color:color-mix(in srgb,var(--follow-active-ink) 28%,transparent)}
+#guide .follow-dot{width:6px;height:6px;border-radius:50%;background:currentColor;display:none;flex:none}
+#guide[aria-pressed=true] .follow-dot{display:inline-block}
+#directions{background:var(--surface-2);color:var(--ink);border:1px solid var(--line)}
+#directions:hover,#guide:not([aria-pressed=true]):hover{filter:brightness(1.06)}
+[data-theme="light"] #directions:hover,[data-theme="light"] #guide:not([aria-pressed=true]):hover{background:rgba(17,24,39,.12);filter:none}
+#x,#shut,#profileShut,#listShut{width:38px;height:38px;padding:0;display:grid;place-items:center;flex:none;border-radius:50%;font-size:15px;color:var(--dim)}
+#x:hover,#shut:hover,#profileShut:hover,#listShut:hover{color:var(--ink);background:var(--surface-2)}
+.icon-ghost{width:38px;height:38px;border-radius:50%;display:grid;place-items:center;color:var(--dim);flex:none}
+.icon-ghost:hover{color:var(--ink);background:var(--line)}
+.icon-ghost:disabled{opacity:.5;cursor:default}
+.text-subtle{width:100%;min-height:38px;border-radius:12px;font-size:13px;font-weight:500;color:var(--dim);margin-top:4px;display:flex;align-items:center;justify-content:center}
+.text-subtle:hover{color:var(--ink);background:color-mix(in srgb,var(--ink) 5%,transparent)}
+#inviteLandingSub{font-size:13.5px;color:var(--dim);margin:4px 0 12px}
+#why{color:var(--dim);font-size:14px;line-height:1.45;margin-top:4px}
+#why:empty{display:none}
+#stats{color:var(--dim);font-size:13.5px;margin:4px 0 10px}
+
+/* Sheet headers & sections */
+.sheet-top{margin-bottom:12px}
+.sheet-heading{min-width:0;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.e2ee-badge{display:inline-flex;align-items:center;gap:4px;font-size:11.5px;font-weight:600;color:var(--dim);background:var(--line);padding:3px 8px;border-radius:999px;white-space:nowrap}
+.section-label{font-size:11px;font-weight:600;letter-spacing:.07em;text-transform:uppercase;color:var(--dim);margin:14px 2px 6px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.section-label .n{font-size:11.5px;font-weight:500;letter-spacing:0;text-transform:none;color:var(--dim)}
+.sheet-actions{display:flex;gap:8px;margin-top:14px}
+.sheet-actions button{flex:1;min-height:46px}
+.btn-danger{background:var(--danger-bg);border:1px solid var(--danger-line);color:var(--danger);border-radius:20px;padding:11px 16px;font-weight:600;font-size:14.5px;min-height:46px}
+.btn-danger:hover{filter:brightness(1.08)}
+.text-danger{width:100%;min-height:42px;border-radius:14px;font-size:13.5px;font-weight:600;color:var(--danger);display:flex;align-items:center;justify-content:center;gap:6px}
+.text-danger:hover{background:var(--danger-bg)}
+.footnote{display:flex;align-items:center;justify-content:center;gap:5px;margin-top:10px;font-size:12px;color:var(--dim)}
+.sheet-divider{height:1px;background:var(--line);margin:12px 0}
+
+/* Room & Friends bottom sheet */
+.list-seg{margin-bottom:10px}
+.social-group-label{font-size:10.5px;font-weight:700;letter-spacing:.08em;text-transform:uppercase;color:var(--dim);margin:12px 6px 4px}
+.person-row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 6px;border-radius:14px}
+.person-row:hover{background:color-mix(in srgb,var(--ink) 4%,transparent)}
+.person-main{display:flex;align-items:center;gap:10px;min-width:0;flex:1}
+.person-copy{min-width:0;flex:1;text-align:left}
+.person-copy b{display:block;font-size:14.5px;font-weight:600;line-height:1.25;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.person-sub{display:block;font-size:12px;color:var(--dim);line-height:1.3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.person-row.is-offline .person-main{opacity:.65}
+.person-end{display:flex;align-items:center;gap:6px;flex:none}
+button.person{display:flex;width:100%;justify-content:space-between;align-items:center;gap:10px;padding:2px 0;flex:1;min-width:0}
+.person .n{font-size:13px;color:var(--dim);white-space:nowrap}
+.row-pill{min-height:34px;padding:6px 12px;border-radius:999px;font-size:13px;font-weight:600;background:color-mix(in srgb,var(--ink) 7%,transparent);border:1px solid var(--line);color:var(--ink);white-space:nowrap}
+.row-pill:hover{background:color-mix(in srgb,var(--ink) 12%,transparent)}
+.row-pill.is-accept{background:var(--primary);border-color:transparent;color:var(--primary-ink)}
+.row-muted-tag{font-size:12px;font-weight:500;color:var(--dim);padding:4px 10px;border-radius:999px;background:color-mix(in srgb,var(--ink) 5%,transparent);white-space:nowrap}
+.room-actions{display:flex;gap:8px;align-items:center;margin-top:12px}
+.room-invite-btn{flex:1;display:inline-flex;align-items:center;justify-content:center;gap:7px;min-height:44px;padding:10px 14px;border-radius:16px;font-size:14px;font-weight:600;background:var(--primary);color:var(--primary-ink)}
+.room-invite-btn:hover{filter:brightness(1.08)}
+.room-copy-btn{width:44px;height:44px;border-radius:16px;display:grid;place-items:center;background:var(--line);color:var(--ink);flex:none}
+.room-copy-btn:hover{background:color-mix(in srgb,var(--ink) 15%,transparent)}
+.friend-code-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:8px 8px 8px 12px;border-radius:14px;background:color-mix(in srgb,var(--ink) 4%,transparent);border:1px solid var(--line);margin-bottom:6px}
+.friend-code-bar small{font-size:12px;color:var(--dim)}
+.friend-code-chip{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:500;color:var(--ink);padding:4px 8px;border-radius:10px}
+.friend-code-chip:hover{background:var(--line)}
+.add-code-form{display:flex;gap:8px;margin-top:10px}
+.add-code-form .field{flex:1;padding:10px 12px;font-size:14px;font-family:'JetBrains Mono',monospace;letter-spacing:.08em;text-transform:uppercase}
+.add-code-form .field::placeholder{font-family:'Space Grotesk',system-ui,sans-serif;letter-spacing:0;text-transform:none;color:var(--dim)}
+.add-code-form button{min-height:42px;padding:0 16px;border-radius:14px;font-size:13.5px;font-weight:600;background:var(--line);color:var(--ink);white-space:nowrap}
+.add-code-form button:hover{background:color-mix(in srgb,var(--ink) 15%,transparent)}
+.quiet-link-row{width:100%;min-height:42px;padding:8px 8px;border-radius:14px;display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:14px;font-weight:600;color:var(--ink)}
+.quiet-link-row:hover{background:color-mix(in srgb,var(--ink) 6%,transparent)}
+.quiet-link-left{display:inline-flex;align-items:center;gap:8px;min-width:0}
+.quiet-link-meta{font-weight:400;color:var(--dim);font-size:12.5px}
+.quiet-link-chev{color:var(--dim);display:grid;place-items:center;flex:none}
+.social-empty{padding:18px 8px;text-align:center;color:var(--dim);font-size:13px}
+
+/* Incoming invite banner */
+#inviteBanner{position:fixed;top:calc(10px + env(safe-area-inset-top,0px));left:max(10px,env(safe-area-inset-left,0px));right:max(10px,env(safe-area-inset-right,0px));margin:auto;max-width:430px;z-index:40;border-radius:22px;padding:10px 10px 10px 12px;display:flex;align-items:center;gap:10px;backdrop-filter:blur(22px) saturate(1.5);-webkit-backdrop-filter:blur(22px) saturate(1.5)}
+#reqBanner{position:fixed;top:calc(68px + env(safe-area-inset-top,0px));left:max(10px,env(safe-area-inset-left,0px));right:max(10px,env(safe-area-inset-right,0px));margin:auto;max-width:430px;z-index:35;border-radius:18px;padding:8px 8px 8px 14px;display:flex;align-items:center;gap:10px}
+#reqBannerText{flex:1;min-width:0;font-size:13.5px;font-weight:500;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#reqBannerShare{min-height:36px;padding:6px 14px;font-size:13px;border-radius:14px;flex:none}
+body.has-invite #reqBanner{top:calc(84px + env(safe-area-inset-top,0px))}
+.handoff-bar{margin-top:10px;padding:9px 10px 9px 12px;border-radius:14px;background:var(--surface-2);border:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:8px}
+.handoff-text{flex:1;min-width:0;font-size:12.5px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.handoff-text b{color:var(--ink);font-weight:600}
+.handoff-actions{display:flex;align-items:center;gap:6px;flex:none}
+.handoff-share{min-height:32px;padding:5px 11px;border-radius:999px;font-size:12.5px;font-weight:600;background:var(--primary);color:var(--primary-ink);white-space:nowrap}
+.handoff-copy{width:32px;height:32px;border-radius:50%;display:grid;place-items:center;background:var(--line);color:var(--ink);flex:none}
+.note-row-wrap{display:flex;align-items:center;gap:6px;padding:4px 4px 4px 12px;border-radius:14px;background:var(--surface-2);border:1px solid var(--line);margin-top:12px}
+.note-row{flex:1;min-width:0;display:flex;align-items:center;justify-content:space-between;gap:8px;padding:6px 4px 6px 0;text-align:left;font-size:13.5px;color:var(--ink)}
+.note-row-left{display:inline-flex;align-items:center;gap:7px;flex:none;font-weight:500}
+.note-row-left svg{color:var(--dim);flex:none}
+.note-row-right{display:inline-flex;align-items:center;gap:4px;min-width:0;justify-content:flex-end}
+.note-row-val{color:var(--dim);font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:150px}
+.note-row-val.has-note{color:var(--ink);font-weight:500}
+.note-row-chev{color:var(--dim);display:grid;place-items:center;flex:none}
+#sheetNoteClear{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font-size:12px;color:var(--dim);flex:none}
+#sheetNoteClear:hover{color:var(--ink);background:var(--line)}
+#cardNote{margin:8px 0 0;padding:7px 10px;border-radius:12px;background:var(--surface-2);border:1px solid var(--line);font-size:13px;color:var(--ink);line-height:1.35;word-break:break-word}
+#dock.note-open{bottom:calc(10px + env(safe-area-inset-bottom,0px) + var(--kb,0px));padding:12px 12px 12px}
+#noteComposer{display:grid;gap:10px}
+.note-comp-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.note-comp-title{font-size:14.5px;font-weight:700;color:var(--ink)}
+.note-comp-meta{display:flex;align-items:center;gap:8px}
+#noteCounter{font-size:12px;color:var(--dim)}
+#noteClear{font-size:12.5px;font-weight:600;color:var(--dim);padding:4px 8px;border-radius:8px}
+#noteClear:hover{color:var(--ink);background:var(--surface-2)}
+#noteClose{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font-size:13px;color:var(--dim);flex:none}
+#noteClose:hover{color:var(--ink);background:var(--surface-2)}
+.note-presets{display:flex;gap:6px;overflow-x:auto;scrollbar-width:none;-ms-overflow-style:none;padding-bottom:1px}
+.note-presets::-webkit-scrollbar{display:none}
+.note-preset{flex:none;padding:6px 12px;border-radius:999px;font-size:12.5px;font-weight:500;color:var(--ink);background:var(--surface-2);white-space:nowrap}
+.note-preset:hover{filter:brightness(1.06)}
+.note-preset[aria-pressed=true]{background:var(--primary);color:var(--primary-ink);font-weight:600}
+.note-input-row{display:flex;align-items:center;gap:8px}
+#noteInput{flex:1;min-width:0;border:0;outline:none;border-radius:999px;padding:10px 14px;font:inherit;font-size:14.5px;color:var(--ink);background:#f3f4f6}
+[data-theme="dark"] #noteInput{background:#1e242e}
+#noteInput::placeholder{color:var(--dim)}
+#noteInput:focus,#noteInput:focus-visible{box-shadow:none;outline:none}
+#noteSave{width:38px;height:38px;border-radius:50%;background:var(--primary);color:var(--primary-ink);display:grid;place-items:center;flex:none}
+#noteSave:hover{filter:brightness(.94)}
+#onboardSheet{position:fixed;left:max(10px,env(safe-area-inset-left,0px));right:max(10px,env(safe-area-inset-right,0px));bottom:calc(10px + env(safe-area-inset-bottom,0px));margin:auto;max-width:430px;z-index:25;border-radius:26px;padding:16px 16px 14px;box-shadow:var(--shadow-sheet)}
+#onboardSheet .section-label{margin:12px 2px 6px}
+#onboardSheet .section-label:first-of-type{margin-top:4px}
+.onboard-hint{font-size:12.5px;color:var(--dim);margin:6px 2px 0;min-height:18px}
+#onboardContinue{width:100%;margin-top:14px}
+.invite-avatar{width:38px;height:38px;border-radius:50%;overflow:hidden;flex:none;border:1.5px solid var(--line)}
+.invite-copy{flex:1;min-width:0}
+.invite-copy b{display:block;font-size:14.5px;line-height:1.2;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.invite-copy small{display:block;font-size:12px;color:var(--dim);line-height:1.3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.invite-banner-actions{display:flex;align-items:center;gap:4px;flex:none}
+#inviteJoin{min-height:38px;padding:8px 16px;font-size:13.5px;border-radius:16px}
+body.has-invite #toastContainer{top:calc(88px + env(safe-area-inset-top,0px))}
+
+/* Join card & Auth */
+#authGate{margin:12px 0 4px;display:grid;gap:8px}
+.google-btn{width:100%;min-height:46px;padding:11px 16px;border-radius:20px;background:#fff;color:#111827;font-weight:600;font-size:14.5px;display:inline-flex;align-items:center;justify-content:center;gap:10px;border:1px solid rgba(17,24,39,.14);box-shadow:0 4px 14px rgba(2,6,18,.12)}
+.google-btn:hover{filter:brightness(.97)}
+.account-bar{width:100%;margin:10px 0 12px;padding:6px 8px;border-radius:14px;display:flex;align-items:center;gap:10px;text-align:left}
+.account-bar:hover{background:color-mix(in srgb,var(--ink) 5%,transparent)}
+.account-avatar{width:36px;height:36px;border-radius:50%;overflow:hidden;flex:none;border:1.5px solid var(--line)}
+.account-copy{flex:1;min-width:0}
+.account-copy b{display:block;font-size:14px;line-height:1.25;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.account-copy small{display:block;font-size:12px;line-height:1.3;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.join-row{display:flex;gap:8px;align-items:center}
+.join-row .field{flex:1;padding:10px 12px;font-size:14.5px}
+.join-row button{min-height:44px;padding:0 16px;flex:none}
+#newRoomPrimary{width:100%}
+#roomCode{font-family:'Space Grotesk',system-ui,sans-serif;letter-spacing:0}
+
+/* Profile sheet (clean horizontal header + avatar popover) */
+.profile-header-row{display:flex;align-items:center;gap:14px;margin:4px 0 16px;position:relative}
+.profile-avatar-btn{width:64px;height:64px;border-radius:50%;position:relative;flex:none;padding:0;border:1.5px solid var(--line);overflow:visible}
+.profile-avatar-btn .avatar-fill{font-size:24px;border-radius:50%;overflow:hidden}
+.avatar-edit-badge{position:absolute;right:-2px;bottom:-2px;width:24px;height:24px;border-radius:50%;background:var(--primary);color:var(--primary-ink);display:grid;place-items:center;border:2px solid var(--g)}
+.profile-id-meta{flex:1;min-width:0;display:grid;gap:4px;justify-items:start}
+#profileEmail{font-size:13.5px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%}
+#profileFriendCode{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--ink);background:color-mix(in srgb,var(--ink) 6%,transparent);border:1px solid var(--line);padding:4px 9px;border-radius:999px}
+#profileFriendCode:hover{background:color-mix(in srgb,var(--ink) 11%,transparent)}
+#avatarMenu{position:absolute;left:0;top:70px;z-index:10;min-width:192px;padding:4px;border-radius:14px;background:var(--g);border:1px solid var(--line);backdrop-filter:blur(22px);-webkit-backdrop-filter:blur(22px);box-shadow:var(--shadow-sheet);display:grid;gap:1px}
+[data-theme="light"] #avatarMenu{border-color:rgba(0,0,0,.08)}
+#avatarMenu button{text-align:left;padding:7px 10px;border-radius:10px;font-size:13.5px;font-weight:500;color:var(--ink);display:flex;align-items:center;justify-content:space-between;gap:10px}
+#avatarMenu button:hover{background:var(--line)}
+.menu-check{color:var(--primary);display:inline-flex;opacity:0}
+#avatarMenu button[data-active=true] .menu-check{opacity:1}
+
+/* Form inputs */
+.field{width:100%;background:var(--surface-2);border:1px solid var(--line);border-radius:14px;padding:11px 14px;color:var(--ink);font:inherit;font-size:15.5px;transition:border-color .18s ease}
+.field:focus{border-color:color-mix(in srgb,var(--ink) 40%,transparent)}
+[data-theme="light"] .field{background:rgba(255,255,255,.92);border-color:rgba(17,24,39,.18)}
 .field::placeholder{color:var(--dim)}
 .stack{display:grid;gap:8px;margin:12px 0}
 .stack label{font-size:11px;letter-spacing:.07em;text-transform:uppercase;font-weight:600;color:var(--dim)}
 .stack label .field{margin-top:6px}
-#toastContainer{position:fixed;top:calc(66px + env(safe-area-inset-top,0px));left:50%;transform:translateX(-50%);z-index:50;display:flex;flex-direction:column;gap:8px;pointer-events:none;max-width:92vw}
-.toast{pointer-events:auto;background:var(--g);border:1px solid var(--line);backdrop-filter:blur(18px);color:var(--ink);padding:10px 18px;border-radius:99px;font-size:13px;font-weight:500;display:flex;gap:8px;align-items:center;box-shadow:0 10px 30px rgba(0,0,0,.4)}
-.toast-error{border-color:#ff7a9c;color:#ff8fa3}
+
+/* Toasts */
+#toastContainer{position:fixed;top:calc(66px + env(safe-area-inset-top,0px));left:50%;transform:translateX(-50%);z-index:50;display:flex;flex-direction:column;gap:8px;pointer-events:none;max-width:92vw;transition:top .2s var(--ease)}
+.toast{pointer-events:auto;background:var(--g);border:1px solid var(--line);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);color:var(--ink);padding:9px 16px;border-radius:99px;font-size:13px;font-weight:500;display:flex;gap:8px;align-items:center;box-shadow:0 10px 28px rgba(0,0,0,.22)}
+.toast-error{border-color:color-mix(in srgb,var(--danger) 55%,transparent);color:var(--danger)}
 .toast-fadeout{opacity:0;transform:translateY(-8px);transition:.25s}
-[data-m=daylight] .toast-error{border-color:#d92d20;color:#b42318}
+
 @media (prefers-reduced-motion:no-preference){
- #dock:not([hidden]),#sheet:not([hidden]),#ask:not([hidden]),#card:not([hidden]),#list:not([hidden]){animation:rise .24s var(--ease)}
+ #dock:not([hidden]),#sheet:not([hidden]),#profileSheet:not([hidden]),#list:not([hidden]),#ask:not([hidden]),#card:not([hidden]){animation:rise .24s var(--ease)}
+ #inviteBanner:not([hidden]),#avatarMenu:not([hidden]),#guidePill:not([hidden]),#reqBanner:not([hidden]),#noteComposer:not([hidden]){animation:toast-in .16s var(--ease)}
+ #onboardSheet:not([hidden]){animation:rise .24s var(--ease)}
  #scrim:not([hidden]){animation:fadein .2s ease}
  @keyframes fadein{from{opacity:0}}
- .status[data-state=live] .status-dot{animation:pulse-dot 2.2s ease-in-out infinite}
- @keyframes pulse-dot{50%{box-shadow:0 0 0 7px color-mix(in srgb,var(--ok) 6%,transparent)}}
- #orbs button{animation:rise .3s var(--ease) backwards}
- #orbs button:nth-child(2){animation-delay:.03s}#orbs button:nth-child(3){animation-delay:.06s}#orbs button:nth-child(4){animation-delay:.09s}
+ .live-pill .live-dot{animation:live-pulse 1.8s ease-in-out infinite}
+ @keyframes live-pulse{50%{opacity:.45;transform:scale(.85)}}
  @keyframes rise{from{opacity:0;transform:translateY(14px) scale(.985)}}
  .toast{animation:toast-in .22s var(--ease)}
  @keyframes toast-in{from{opacity:0;transform:translateY(-8px) scale(.96)}}
 }
 @media (prefers-reduced-motion:reduce){*,*::before,*::after{animation-duration:.01ms!important;transition-duration:.01ms!important}}
-</style></head><body data-m="fiord">
+</style></head><body>
 <div id="map"></div><canvas id="c" aria-hidden="true"></canvas>
 <div id="toastContainer" aria-live="polite"></div>
-<button id="who" class="g" hidden aria-expanded="false" aria-controls="list"><span id="whoName" style="margin-left:0;font-weight:700;color:inherit">drift</span><span id="whoCount">not joined</span></button>
-<div id="list" class="g" hidden></div>
-<div id="orbs"><button class="g" id="north" aria-label="Face north">N</button><button class="g" id="tilt" aria-label="Toggle 3D">2D</button><button class="g" id="style" aria-label="Change map style">◐</button><button class="g" id="me" aria-label="Center on me">◎</button></div>
-<div id="ask" class="g"><b class="t">Find your people</b><p id="why"></p>
-<div class="stack">
-<label>Your name<input id="yourName" class="field" maxlength="40" placeholder="e.g. Tanish" autocomplete="off"></label>
-<label>Room code<div class="row" style="margin-top:6px;justify-content:flex-start"><input id="roomCode" class="field" maxlength="300" placeholder="Enter code or paste an invite link" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" style="flex:1;text-transform:uppercase"><button class="alt" id="newRoom" type="button">New room</button></div></label>
+
+<div id="inviteBanner" class="g" hidden role="alert" aria-live="assertive">
+ <div class="invite-avatar"><span id="inviteAvatar" class="avatar-fill">?</span></div>
+ <div class="invite-copy"><b id="inviteName"></b><small id="inviteMeta"></small></div>
+ <div class="invite-banner-actions">
+  <button type="button" id="inviteDecline" class="icon-ghost" aria-label="Decline invite">✕</button>
+  <button type="button" id="inviteJoin" class="go">Join</button>
+ </div>
 </div>
-<div class="row"><button class="go" id="allow" style="flex:1">Use my location</button><button class="alt" id="demo">View only</button></div></div>
+
+<div id="reqBanner" class="g" hidden role="status" aria-live="polite">
+ <span id="reqBannerText"></span>
+ <button type="button" id="reqBannerShare" class="go">Share</button>
+ <button type="button" id="reqBannerDismiss" class="icon-ghost" aria-label="Dismiss request">✕</button>
+</div>
+
+<div id="topLeft">
+ <button id="profileBtn" class="g" hidden aria-label="Open profile" aria-expanded="false" aria-controls="profileSheet"><span id="profileBtnAvatar" class="avatar-fill">?</span></button>
+ <button id="who" class="g" hidden aria-expanded="false" aria-controls="list"><span id="whoName" class="code"></span><span id="whoCount"></span><i id="whoDot" class="pending-dot" hidden aria-hidden="true"></i></button>
+</div>
+
+<div id="orbs">
+ <button class="g" id="north" hidden aria-label="Reset north"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 15.5 12 12 10 8.5 12 12 2" fill="currentColor" stroke="none"/><polygon points="12 22 8.5 12 12 14 15.5 12 12 22"/></svg></button>
+ <button class="g" id="tilt" aria-label="Toggle 3D" aria-pressed="true"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/></svg></button>
+ <button class="g" id="me" aria-label="Center on me"><svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="7"/><circle cx="12" cy="12" r="2" fill="currentColor" stroke="none"/><line x1="12" y1="2" x2="12" y2="5"/><line x1="12" y1="19" x2="12" y2="22"/><line x1="2" y1="12" x2="5" y2="12"/><line x1="19" y1="12" x2="22" y2="12"/></svg></button>
+</div>
+
+<div id="ask" class="g">
+ <b class="t" id="askTitle">Drift</b>
+ <p id="inviteLandingSub" hidden></p>
+ <div id="authGate" hidden>
+  <button class="google-btn" id="googleSignIn" type="button"><svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path fill="#4285F4" d="M22.56 12.25c0-.78-.07-1.53-.2-2.25H12v4.26h5.92c-.26 1.37-1.04 2.53-2.21 3.31v2.77h3.57c2.08-1.92 3.28-4.74 3.28-8.09z"/><path fill="#34A853" d="M12 23c2.97 0 5.46-.98 7.28-2.66l-3.57-2.77c-.98.66-2.23 1.06-3.71 1.06-2.86 0-5.29-1.93-6.16-4.53H2.18v2.84C3.99 20.53 7.7 23 12 23z"/><path fill="#FBBC05" d="M5.84 14.09c-.22-.66-.35-1.36-.35-2.09s.13-1.43.35-2.09V7.07H2.18C1.43 8.55 1 10.22 1 12s.43 3.45 1.18 4.93l2.85-2.22.81-.62z"/><path fill="#EA4335" d="M12 5.38c1.62 0 3.06.56 4.21 1.64l3.15-3.15C17.45 2.09 14.97 1 12 1 7.7 1 3.99 3.47 2.18 7.07l3.66 2.84c.87-2.6 3.3-4.53 6.16-4.53z"/></svg><span id="googleSignInLabel">Continue with Google</span></button>
+ </div>
+ <button type="button" id="accountBar" class="account-bar" hidden aria-label="Open profile">
+  <span class="account-avatar"><span id="accountAvatar" class="avatar-fill">?</span></span>
+  <span class="account-copy"><b id="accountName"></b><small id="accountEmail"></small></span>
+  <span class="quiet-link-chev" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
+ </button>
+ <div id="joinForm">
+  <div id="nameField" class="stack" style="margin:0 0 10px">
+   <label>Your name<input id="yourName" class="field" maxlength="40" placeholder="Name" autocomplete="off"></label>
+  </div>
+  <div id="inviteLandingActions" hidden>
+   <button class="go" id="acceptInviteLandingBtn" type="button" style="width:100%"></button>
+   <button class="text-subtle" id="cancelInviteLandingBtn" type="button">Start a new room instead</button>
+  </div>
+  <div id="defaultLandingActions">
+   <button class="go" id="newRoomPrimary" type="button">New room</button>
+   <div class="sheet-divider"></div>
+   <div class="join-row">
+    <input id="roomCode" class="field" maxlength="300" placeholder="Paste invite link" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" aria-label="Invite link">
+    <button class="alt" id="demo" type="button" disabled>Join</button>
+   </div>
+  </div>
+  <p id="why"></p>
+  <div id="askFriendsWrap" hidden>
+   <div class="sheet-divider"></div>
+   <button type="button" id="askFriendsBtn" class="quiet-link-row">
+    <span class="quiet-link-left"><span>Friends</span><i id="askFriendsDot" class="pending-dot" hidden aria-hidden="true"></i><span id="askFriendsMeta" class="quiet-link-meta"></span></span>
+    <span class="quiet-link-chev" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
+   </button>
+  </div>
+ </div>
+</div>
+
+<div id="guidePill" class="g" hidden>
+ <button type="button" id="guidePillMain" class="guide-pill-main" aria-label="Show guided person">
+  <span class="guide-avatar"><span id="guideAvatar" class="avatar-fill">?</span></span>
+  <span id="guideText"></span>
+ </button>
+ <button type="button" id="guideClear" class="guide-clear" aria-label="Stop guiding">✕</button>
+</div>
+
 <div id="dock" class="g" hidden>
- <div id="card" hidden><div class="row"><b class="t" id="name"></b><button id="x" class="alt" aria-label="Close">✕</button></div>
-  <p class="n" id="stats" style="margin:6px 0 12px"></p>
-  <div class="row" style="margin-bottom:12px"><button class="go" id="meet" style="flex:1">Meet halfway</button><button class="alt" id="follow">Follow</button></div>
-  <a id="directions" class="alt" href="#" target="_blank" rel="noopener" hidden style="display:block;text-align:center;text-decoration:none;margin-bottom:12px">Directions</a></div>
- <div class="row"><div class="seg" id="seg" role="group" aria-label="Location precision"><button aria-pressed="true">Exact</button><button aria-pressed="false">Fuzzy</button><button aria-pressed="false">Hidden</button></div><button class="go n" id="share">Share</button></div>
+ <div id="card" hidden>
+  <div class="card-head">
+   <div class="card-avatar"><span id="cardAvatar" class="avatar-fill">?</span></div>
+   <div class="card-copy">
+    <b class="t" id="name"></b>
+    <p id="stats"></p>
+   </div>
+   <button id="x" aria-label="Close">✕</button>
+  </div>
+  <p id="cardNote" hidden></p>
+  <div class="card-actions">
+   <button id="guide" type="button" aria-pressed="false"><i class="follow-dot" aria-hidden="true"></i><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg><span id="guideLabel">Guide</span></button>
+   <a id="directions" href="#" target="_blank" rel="noopener" hidden>Open in Maps<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg></a>
+  </div>
+ </div>
+ <form id="noteComposer" hidden>
+  <div class="note-comp-head">
+   <span class="note-comp-title">Status note</span>
+   <div class="note-comp-meta">
+    <span id="noteCounter" class="n">0/40</span>
+    <button type="button" id="noteClear" hidden>Clear</button>
+    <button type="button" id="noteClose" aria-label="Close">✕</button>
+   </div>
+  </div>
+  <div class="note-presets" id="notePresets" role="group" aria-label="Quick statuses">
+   <button type="button" class="note-preset" data-note="On my way">On my way</button>
+   <button type="button" class="note-preset" data-note="Here">Here</button>
+   <button type="button" class="note-preset" data-note="5 min">5 min</button>
+   <button type="button" class="note-preset" data-note="Busy">Busy</button>
+   <button type="button" class="note-preset" data-note="Eating">Eating</button>
+  </div>
+  <div class="note-input-row">
+   <input id="noteInput" maxlength="40" placeholder="Write a quick note…" autocomplete="off" aria-label="Status note">
+   <button type="submit" id="noteSave" aria-label="Save note"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg></button>
+  </div>
+ </form>
+ <div class="dock-row" id="dockLiveRow" hidden>
+  <div class="seg" id="seg" role="group" aria-label="Location precision">
+   <button type="button" aria-pressed="true">Exact</button>
+   <button type="button" aria-pressed="false">Fuzzy</button>
+  </div>
+  <button type="button" class="live-pill" id="livePill" aria-label="Live sharing options"><i class="live-dot" aria-hidden="true"></i>Live</button>
+ </div>
+ <button type="button" class="go" id="shareOffBtn">Share location</button>
 </div>
+
 <div id="scrim" hidden></div>
+
+<div id="list" class="g" hidden role="dialog" aria-modal="true" aria-labelledby="listTitle">
+ <div class="row sheet-top">
+  <b class="t" id="listTitle"></b>
+  <button id="listShut" aria-label="Close">✕</button>
+ </div>
+ <div id="listBody"></div>
+</div>
+
 <div id="sheet" class="g" hidden role="dialog" aria-modal="true" aria-labelledby="sheetTitle">
  <div class="row sheet-top">
   <div class="sheet-heading">
-   <b class="t" id="sheetTitle">Share your location</b>
-   <div class="sheet-sub"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg><span>Room <b id="sheetRoom" class="n"></b> · End-to-end encrypted</span></div>
+   <b class="t" id="sheetTitle">Live sharing</b>
+   <span class="e2ee-badge"><svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>Encrypted</span>
   </div>
   <button id="shut" aria-label="Close">✕</button>
  </div>
-
- <div id="shareStatus" class="status" data-state="off">
-  <div class="status-main">
-   <span class="status-dot" aria-hidden="true"></span>
-   <div class="status-copy">
-    <div class="status-line"><b id="statusTitle">Not sharing</b><span id="statusBadge" class="badge" data-prec="2">Hidden</span></div>
-    <div id="sheetInfo" class="status-meta">Only you can see your location</div>
-   </div>
-  </div>
-  <div id="sheetPeople" class="status-people"></div>
+ <div class="section-label"><span>Duration</span><span id="durLeft" class="n" hidden></span></div>
+ <div class="seg" id="dur" role="group" aria-label="Sharing duration">
+  <button type="button" data-s="900" aria-pressed="false">15m</button>
+  <button type="button" data-s="3600" aria-pressed="true">1h</button>
+  <button type="button" data-s="14400" aria-pressed="false">4h</button>
+  <button type="button" data-s="0" aria-pressed="false">No limit</button>
  </div>
-
- <div class="section-label">Share for</div>
- <div class="seg" id="dur" role="group" aria-label="Sharing duration"><button data-s="900" aria-pressed="false">15 min</button><button data-s="3600" aria-pressed="true">1 hour</button><button data-s="14400" aria-pressed="false">4 hours</button><button data-s="0" aria-pressed="false">No limit</button></div>
-
+ <div class="note-row-wrap">
+  <button type="button" class="note-row" id="sheetNoteBtn">
+   <span class="note-row-left"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span>Status note</span></span>
+   <span class="note-row-right"><span class="note-row-val" id="sheetNoteVal">Add…</span><span class="note-row-chev" id="sheetNoteChev" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span></span>
+  </button>
+  <button type="button" id="sheetNoteClear" hidden aria-label="Clear status note">✕</button>
+ </div>
  <div class="sheet-actions">
-  <button class="go" id="startBtn">Start sharing</button>
-  <button id="end" hidden>Stop sharing</button>
+  <button type="button" class="go" id="startBtn" hidden>Share location</button>
+  <button type="button" class="btn-danger" id="end">Stop sharing</button>
  </div>
- <p class="hint">Keep Drift open and on screen — browsers pause location updates in the background.</p>
-
- <div class="sheet-divider"></div>
- <div class="section-label">Invite friends</div>
- <div class="invite-row">
-  <button id="copy"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></svg><span id="copyLabel">Copy invite link</span></button>
-  <button id="nativeShare" hidden><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12"/><path d="m7 8 5-5 5 5"/><path d="M5 13v6a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-6"/></svg>Share…</button>
- </div>
- <p class="hint">Only people with this link can see your location. The server only relays scrambled data.</p>
- <p id="msg" role="status"></p>
-
- <div class="sheet-divider"></div>
- <button id="leaveRoom">Leave room</button>
+ <p class="footnote"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="16" x2="12" y2="12"/><line x1="12" y1="8" x2="12.01" y2="8"/></svg>Updates pause in background.</p>
 </div>
+
+<div id="profileSheet" class="g" hidden role="dialog" aria-modal="true" aria-labelledby="profileTitle">
+ <div class="row sheet-top">
+  <b class="t" id="profileTitle">Profile</b>
+  <button id="profileShut" aria-label="Close">✕</button>
+ </div>
+ <div class="profile-header-row">
+  <button type="button" id="profileAvatarBtn" class="profile-avatar-btn" aria-label="Change avatar" aria-expanded="false" aria-controls="avatarMenu">
+   <span id="profileAvatarPreview" class="avatar-fill">?</span>
+   <span class="avatar-edit-badge" aria-hidden="true"><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg></span>
+  </button>
+  <input id="avatarFile" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
+  <div id="avatarMenu" hidden role="menu">
+   <button type="button" role="menuitem" id="uploadAvatarBtn" data-mode="custom"><span>Upload photo</span><span class="menu-check" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span></button>
+   <button type="button" role="menuitem" id="resetAvatarBtn" data-mode="google" hidden><span>Use Google photo</span><span class="menu-check" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span></button>
+   <button type="button" role="menuitem" id="initialsAvatarBtn" data-mode="initials"><span>Use initials</span><span class="menu-check" aria-hidden="true"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg></span></button>
+  </div>
+  <div class="profile-id-meta">
+   <span id="profileEmail"></span>
+   <button type="button" id="profileFriendCode" hidden aria-label="Copy friend code"></button>
+  </div>
+ </div>
+ <div class="section-label">Display name</div>
+ <input id="profileNameInput" class="field" maxlength="40" placeholder="Name" autocomplete="name">
+ <div class="sheet-actions">
+  <button class="go" id="saveProfile" type="button" disabled>Save</button>
+ </div>
+ <div class="section-label">Appearance</div>
+ <div class="seg" id="themeSeg" role="group" aria-label="Appearance">
+  <button type="button" data-theme-pref="auto" aria-pressed="true">Auto</button>
+  <button type="button" data-theme-pref="light" aria-pressed="false">Light</button>
+  <button type="button" data-theme-pref="dark" aria-pressed="false">Dark</button>
+ </div>
+ <div id="profileSignOutWrap" hidden>
+  <div class="sheet-divider"></div>
+  <button id="signOutBtn" class="text-danger" type="button">Sign out</button>
+ </div>
+</div>
+
+<div id="onboardSheet" class="g" hidden role="dialog" aria-label="Quick setup">
+ <div class="section-label">Appearance</div>
+ <div class="seg" id="onboardThemeSeg" role="group" aria-label="Appearance">
+  <button type="button" data-theme-pref="auto" aria-pressed="true">Auto</button>
+  <button type="button" data-theme-pref="light" aria-pressed="false">Light</button>
+  <button type="button" data-theme-pref="dark" aria-pressed="false">Dark</button>
+ </div>
+ <div class="section-label">Sharing mode</div>
+ <div class="seg" id="onboardPrecSeg" role="group" aria-label="Default sharing mode">
+  <button type="button" data-prec="0" aria-pressed="true">Exact</button>
+  <button type="button" data-prec="1" aria-pressed="false">Fuzzy</button>
+ </div>
+ <p class="onboard-hint" id="onboardPrecHint">Exact pin on the map</p>
+ <button type="button" class="go" id="onboardContinue">Continue</button>
+</div>
+
 <script defer src="config.js"></script>
+<script type="module" src="auth.js"></script>
+<script defer src="social.js"></script>
+<script defer src="relay.js"></script>
 <script defer src="app.js"></script>
 </body></html>
