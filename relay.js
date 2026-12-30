@@ -2,10 +2,32 @@
 // Carries ONLY opaque AES-256-GCM ciphertext blobs (`loc`) for location + notes,
 // minimal nudge/ping metadata (`requests`, `pings`), and online presence (`/presence/{uid}`).
 (() => {
+  const ACTIVE_CONN_KEY = "drift:activeConn";
   let rtdbMod = null;
   let db = null;
   let active = null;
   let connectSeq = 0;
+
+  function readActiveConn() {
+    try {
+      const raw = sessionStorage.getItem(ACTIVE_CONN_KEY);
+      if (!raw) return null;
+      const obj = JSON.parse(raw);
+      return obj?.roomId && obj?.connId ? obj : null;
+    } catch (_) { return null; }
+  }
+  function saveActiveConn(roomId, connId) {
+    try { sessionStorage.setItem(ACTIVE_CONN_KEY, JSON.stringify({ roomId, connId })); } catch (_) { }
+  }
+  function clearActiveConn(expectedConnId) {
+    try {
+      if (expectedConnId) {
+        const cur = readActiveConn();
+        if (cur && cur.connId !== expectedConnId) return;
+      }
+      sessionStorage.removeItem(ACTIVE_CONN_KEY);
+    } catch (_) { }
+  }
 
   // Global user presence state (independent of room membership)
   let presenceUid = null;
@@ -65,6 +87,10 @@
     clearTimeout(presenceHideTimer);
     presenceHideTimer = null;
     if (presenceUid) writePresence(false);
+    // Best-effort cleanup of this tab's unique room peer node on reload/close.
+    if (active && rtdbMod) {
+      try { rtdbMod.remove(active.peerRef).catch(() => { }); } catch (_) { }
+    }
   }
 
   function bindPresenceEvents() {
@@ -150,6 +176,7 @@
     try { cur.unsubConn?.(); } catch (_) { }
     try { await rtdbMod.onDisconnect(cur.peerRef).cancel(); } catch (_) { }
     try { await rtdbMod.remove(cur.peerRef); } catch (_) { }
+    clearActiveConn(cur.id);
   }
 
   async function connect({ room, id, uid, name, avatar, onPeers, onLoc, onHide, onRequest, onPing, onConn, onError }) {
@@ -158,6 +185,12 @@
     if (seq !== connectSeq) return;
     if (!(await ensureDb())) throw new Error("Realtime Database is not configured.");
     if (seq !== connectSeq) return;
+    // Immediately clean up an orphaned connection left by a hard reload (Cmd+Option+R) in this tab.
+    const prevConn = readActiveConn();
+    if (prevConn && prevConn.roomId === room && prevConn.connId !== id) {
+      try { rtdbMod.remove(rtdbMod.ref(db, `rooms/${room}/peers/${prevConn.connId}`)).catch(() => { }); } catch (_) { }
+    }
+    saveActiveConn(room, id);
     const peersRef = rtdbMod.ref(db, `rooms/${room}/peers`);
     const peerRef = rtdbMod.ref(db, `rooms/${room}/peers/${id}`);
     const reqsRef = rtdbMod.ref(db, `rooms/${room}/requests`);
@@ -217,9 +250,10 @@
           avatar: p.avatar || null,
           sharing: !!p.sharing,
           connected: p.connected !== false,
+          updatedAt: typeof p.updatedAt === "number" ? p.updatedAt : 0,
           loc: p.loc || null
         });
-        if (pid === id) continue;
+        if (pid === id || (uid && p.uid === uid)) continue;
         const prevLoc = state.lastLocs.get(pid);
         const prevSharing = state.lastSharing.get(pid);
         if (p.sharing && typeof p.loc === "string" && p.loc !== prevLoc) {

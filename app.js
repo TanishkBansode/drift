@@ -35,7 +35,9 @@
     const v = localStorage.getItem(THEME_KEY);
     return v === "light" || v === "dark" || v === "auto" ? v : "auto";
   })();
+  const resolvedDark = () => themePref === "dark" || (themePref === "auto" && mqDark.matches);
   const isDark = () => document.documentElement.dataset.theme === "dark";
+  let styleSeq = 0;
   function syncThemeSeg() {
     const el = $("themeSeg");
     if (!el) return;
@@ -46,7 +48,7 @@
   function applyTheme(pref, opts = {}) {
     themePref = pref === "light" || pref === "dark" ? pref : "auto";
     try { localStorage.setItem(THEME_KEY, themePref); } catch (_) { }
-    const nextDark = themePref === "dark" || (themePref === "auto" && mqDark.matches);
+    const nextDark = resolvedDark();
     const nextTheme = nextDark ? "dark" : "light";
     const changed = document.documentElement.dataset.theme !== nextTheme;
     document.documentElement.dataset.theme = nextTheme;
@@ -54,12 +56,16 @@
     if (tc) tc.content = nextDark ? "#0F141B" : "#F8FAFC";
     syncThemeSeg();
     if (changed && !opts.silent && map) {
+      const seq = ++styleSeq;
       const center = map.getCenter(), zoom = map.getZoom(), pitch = map.getPitch(), bearing = map.getBearing();
-      map.setStyle(style());
+      map.setStyle(style(nextDark));
       map.once("style.load", () => {
+        if (seq !== styleSeq) return;
         map.jumpTo({ center, zoom, pitch, bearing });
         const vis = map.getPitch() > 8;
         if (map.getLayer("bld")) map.setLayoutProperty("bld", "visibility", vis ? "visible" : "none");
+        map.resize();
+        dirty = true;
       });
     }
     dirty = true;
@@ -691,9 +697,26 @@
 
   function onPeers(list) {
     const wasFirstSnapshotDone = gotFirstPeers;
-    const seen = new Set();
+    const myUid = authUser?.uid || null;
+    // Deduplicate by uid (never render own ghost clone, keep newest connected session per user).
+    const dedup = new Map();
     for (const entry of list) {
       if (!entry.id || entry.id === clientId) continue;
+      if (myUid && entry.uid && entry.uid === myUid) continue;
+      const key = entry.uid || `id:${entry.id}`;
+      const prev = dedup.get(key);
+      if (!prev) {
+        dedup.set(key, entry);
+      } else {
+        const score = e => (e.connected !== false ? 2 : 0) + (e.sharing ? 1 : 0);
+        const sNew = score(entry), sPrev = score(prev);
+        if (sNew > sPrev || (sNew === sPrev && (entry.updatedAt || 0) >= (prev.updatedAt || 0))) {
+          dedup.set(key, entry);
+        }
+      }
+    }
+    const seen = new Set();
+    for (const entry of dedup.values()) {
       seen.add(entry.id);
       let p = peers.get(entry.id);
       const isNew = !p;
@@ -1374,8 +1397,8 @@
   }
 
   // ----- map themes -----
-  function style() {
-    const C = TH[isDark() ? "dark" : "light"];
+  function style(dark = resolvedDark()) {
+    const C = TH[dark ? "dark" : "light"];
     const l = (id, type, layer, paint, x = {}) => ({ id, type, source: "o", "source-layer": layer, paint, ...x });
     const h = ["coalesce", ["get", "render_height"], 6];
     const label = { "text-color": C.label, "text-halo-color": C.halo, "text-halo-width": 1.5 };
@@ -1397,16 +1420,46 @@
         l("water-label", "symbol", "water_name", label, { minzoom: 12, layout: { ...text, "text-size": 12 } }),
         l("waterway-label", "symbol", "waterway", label, { minzoom: 14, layout: { ...text, "text-size": 11, "symbol-placement": "line" } }),
         l("poi", "symbol", "poi", label, { minzoom: 15, layout: { ...text, "text-size": 11, "text-max-width": 8, "text-optional": true, "symbol-sort-key": ["get", "rank"] } }),
-        l("housenumber", "symbol", "housenumber", { "text-color": isDark() ? "#64748b" : "#6e7488", "text-halo-color": C.halo, "text-halo-width": 1 }, { minzoom: 18, layout: { "text-field": ["get", "housenumber"], "text-font": ["Noto Sans Regular"], "text-size": 10, "text-optional": true } })
+        l("housenumber", "symbol", "housenumber", { "text-color": dark ? "#64748b" : "#6e7488", "text-halo-color": C.halo, "text-halo-width": 1 }, { minzoom: 18, layout: { "text-field": ["get", "housenumber"], "text-font": ["Noto Sans Regular"], "text-size": 10, "text-optional": true } })
       ]
     };
   }
   let map = null;
   if (window.maplibregl) {
+    const initDark = resolvedDark();
+    document.documentElement.dataset.theme = initDark ? "dark" : "light";
     map = new maplibregl.Map({
-      container: "map", style: style(), center: A, zoom: 11, pitch: 45, maxPitch: 72, attributionControl: false,
+      container: "map", style: style(initDark), center: A, zoom: 11, pitch: 45, maxPitch: 72, attributionControl: false,
       pixelRatio: Math.min(devicePixelRatio || 1, 2), fadeDuration: 0, refreshExpiredTiles: false, maxTileCacheZoomLevels: 5
     });
+    const isDevHost = location.hostname === "localhost" || location.hostname === "127.0.0.1";
+    let initialStyleLoaded = false, styleRetried = false;
+    map.once("style.load", () => { initialStyleLoaded = true; });
+    map.on("error", e => {
+      const msg = e?.error?.message || "";
+      if (e?.error?.name === "AbortError" || /abort/i.test(msg)) return;
+      if (isDevHost) console.warn("MapLibre error:", e?.error || e);
+      if (!initialStyleLoaded && !styleRetried) {
+        styleRetried = true;
+        setTimeout(() => {
+          if (!initialStyleLoaded && map) {
+            const seq = ++styleSeq;
+            map.setStyle(style(resolvedDark()));
+            map.once("style.load", () => {
+              if (seq !== styleSeq) return;
+              initialStyleLoaded = true;
+              map.resize();
+              dirty = true;
+            });
+          }
+        }, 400);
+      }
+    });
+    const mapCanvas = map.getCanvas();
+    if (mapCanvas) {
+      mapCanvas.addEventListener("webglcontextlost", e => { e.preventDefault(); });
+      mapCanvas.addEventListener("webglcontextrestored", () => { map.resize(); dirty = true; });
+    }
     const attrib = new maplibregl.AttributionControl({ compact: true });
     map.addControl(attrib, "bottom-left");
     // MapLibre v4 renders <details open> and/or .maplibregl-compact-show on desktop.
@@ -1419,7 +1472,7 @@
     collapseAttrib();
     setTimeout(collapseAttrib, 0);
     requestAnimationFrame(collapseAttrib);
-    map.on("load", collapseAttrib);
+    map.on("load", () => { collapseAttrib(); map.resize(); dirty = true; });
     map.on("resize", collapseAttrib);
     let bldVis = null;
     const syncNorth = () => {
@@ -2788,6 +2841,7 @@
         }, () => { }, { enableHighAccuracy: sharing && prec === 0, maximumAge: 0, timeout: 8000 });
       }
       ensureWatch();
+      map?.resize();
       dirty = true;
     }
   });
