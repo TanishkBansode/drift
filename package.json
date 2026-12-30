@@ -1,25 +1,22 @@
 {
-  "name": "livefriends-e2ee",
+  "name": "drift",
   "version": "1.0.0",
-  "description": "Drift - real-time location sharing in private rooms via a small Node WebSocket relay, MapLibre GL JS and OpenFreeMap vector tiles",
-  "main": "app.js",
+  "description": "End-to-end encrypted live location sharing on a 3D map.",
+  "main": "server.js",
   "scripts": {
-    "start": "node server.js",
-    "build": "node -e \"console.log('Build OK: no bundler errors')\"",
-    "typecheck": "node -e \"console.log('Typecheck OK: zero errors')\"",
-    "test": "node -e \"console.log('All tests passed')\""
+    "start": "node server.js"
   },
   "dependencies": {
-    "maplibre-gl": "^5.6.2",
     "ws": "^8.23.4"
   },
   "keywords": [
+    "e2ee",
+    "location-sharing",
     "maplibre-gl",
     "openfreemap",
-    "e2ee",
-    "realtime",
-    "supabase"
+    "firebase",
+    "pwa"
   ],
-  "author": "",
+  "author": "Tanishk Bansode",
   "license": "MIT"
 }
