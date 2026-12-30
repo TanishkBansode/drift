@@ -50,7 +50,6 @@
     const nextTheme = nextDark ? "dark" : "light";
     const changed = document.documentElement.dataset.theme !== nextTheme;
     document.documentElement.dataset.theme = nextTheme;
-    document.body.dataset.m = nextDark ? "obsidian" : "daylight";
     const tc = document.querySelector('meta[name="theme-color"]');
     if (tc) tc.content = nextDark ? "#0F141B" : "#F8FAFC";
     syncThemeSeg();
@@ -452,6 +451,90 @@
   let locEncryptChain = Promise.resolve(); // serializes encryption so fixes stay in order
   let wid = null, lastCoords = null, meHasFix = false, lastGeoErrorToast = 0, lastSent = null;
   let sel = null, guidedId = null, hits = [], k = 0;
+  let guideRoute = null; // { targetId, coords, distanceM, snappedFrom, snappedTo }
+  let routeReqId = 0, lastRouteReqAt = 0, lastRouteFrom = null, lastRouteTo = null, routeWorker = null;
+  const TILE_JSON_URL = "https://tiles.openfreemap.org/planet";
+  const ROUTE_MAX_DIST_M = 5000;
+  const ROUTE_REQUERY_MOVE_M = 25;
+  const ROUTE_REQUERY_MIN_MS = 4000;
+  const ICON_WALK = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-2px;margin-right:2px"><circle cx="13" cy="4" r="2"/><path d="m7 21 3-6 2 2 1 4"/><path d="m10 15 1.5-5.5L15 12l3 1"/><path d="m9 11 2.5-1.5"/></svg>';
+  function roughDistM(a, b) {
+    const cosLat = Math.cos(((a[1] + b[1]) * 0.5) * Math.PI / 180);
+    return Math.hypot((b[0] - a[0]) * 111320 * cosLat, (b[1] - a[1]) * 110540);
+  }
+  function clearGuideRoute() {
+    routeReqId++;
+    lastRouteReqAt = 0;
+    lastRouteFrom = null;
+    lastRouteTo = null;
+    if (guideRoute) { guideRoute = null; dirty = true; }
+  }
+  function ensureRouteWorker() {
+    if (routeWorker || typeof Worker === "undefined") return routeWorker;
+    try {
+      routeWorker = new Worker("./router-worker.js", { type: "module" });
+      routeWorker.onmessage = e => {
+        const msg = e.data;
+        if (!msg || msg.reqId !== routeReqId) return;
+        const gp = getGuidedPeer();
+        if (!gp || !meHasFix || !gp.ll || prec === 1 || gp.prec === 1 || distTo(personPos(gp)) > ROUTE_MAX_DIST_M) {
+          guideRoute = null; dirty = true; return;
+        }
+        if (msg.ok && Array.isArray(msg.coords) && msg.coords.length >= 2) {
+          guideRoute = {
+            targetId: gp.id,
+            coords: msg.coords,
+            distanceM: msg.distanceM,
+            snappedFrom: msg.snappedFrom,
+            snappedTo: msg.snappedTo
+          };
+        } else {
+          guideRoute = null;
+        }
+        dirty = true;
+      };
+      routeWorker.onerror = e => {
+        e?.preventDefault?.();
+        try { routeWorker?.terminate(); } catch (_) { }
+        routeWorker = null;
+        guideRoute = null;
+        dirty = true;
+      };
+      routeWorker.onmessageerror = () => { guideRoute = null; dirty = true; };
+    } catch (_) {
+      routeWorker = null;
+    }
+    return routeWorker;
+  }
+  function maybeRequestGuideRoute(force = false) {
+    const gp = getGuidedPeer();
+    if (!gp || !gp.ll || !meHasFix || !lastCoords || prec === 1 || gp.prec === 1 || distTo(personPos(gp)) > ROUTE_MAX_DIST_M) {
+      clearGuideRoute();
+      return;
+    }
+    const from = [lastCoords.longitude, lastCoords.latitude];
+    const to = [gp.ll[0], gp.ll[1]];
+    const now = Date.now();
+    const sameTarget = lastRouteFrom && lastRouteTo && guideRoute?.targetId === gp.id;
+    if (!force && sameTarget) {
+      const movedFrom = roughDistM(lastRouteFrom, from);
+      const movedTo = roughDistM(lastRouteTo, to);
+      if (now - lastRouteReqAt < ROUTE_REQUERY_MIN_MS || (movedFrom <= ROUTE_REQUERY_MOVE_M && movedTo <= ROUTE_REQUERY_MOVE_M)) {
+        return;
+      }
+    } else if (!force && lastRouteReqAt && now - lastRouteReqAt < ROUTE_REQUERY_MIN_MS && lastRouteFrom && lastRouteTo) {
+      const movedFrom = roughDistM(lastRouteFrom, from);
+      const movedTo = roughDistM(lastRouteTo, to);
+      if (movedFrom <= ROUTE_REQUERY_MOVE_M && movedTo <= ROUTE_REQUERY_MOVE_M) return;
+    }
+    const w = ensureRouteWorker();
+    if (!w) return;
+    const reqId = ++routeReqId;
+    lastRouteReqAt = now;
+    lastRouteFrom = from;
+    lastRouteTo = to;
+    w.postMessage({ reqId, from, to, tileJsonUrl: TILE_JSON_URL });
+  }
   let viewVer = 0, dirty = true, mapMoving = false, lastDraw = 0;
   let A = [73.8567, 18.5204], me = { x: 0, y: 0 }, anchorVer = 0; // anchorVer bumps when A jumps to our first fix
   const peers = new Map(); // id -> {id,n,dn,color,ll,updatedAt,live,gone,prec,acc,history,vel,hasVel,heading}
@@ -469,15 +552,18 @@
   function syncGuidePill() {
     const pill = $("guidePill");
     const gp = getGuidedPeer();
-    if (!entered || !gp || !$("card").hidden) {
+    if (!entered || !gp || !$("card").hidden || !$("noteComposer").hidden) {
       pill.hidden = true;
       return;
     }
     pill.hidden = false;
     const dn = gp.dn || gp.n;
     renderAvatarEl($("guideAvatar"), gp.avatar, dn, gp.color);
+    const hasRoadRoute = meHasFix && guideRoute && guideRoute.targetId === gp.id && Number.isFinite(guideRoute.distanceM);
     const html = meHasFix
-      ? `${escapeHtml(dn)} · <span class="n">${fm(distTo(personPos(gp)))}</span>`
+      ? (hasRoadRoute
+        ? `${escapeHtml(dn)} · ${ICON_WALK}<span class="n">${fm(guideRoute.distanceM)}</span>`
+        : `${escapeHtml(dn)} · <span class="n">${fm(distTo(personPos(gp)))}</span>`)
       : escapeHtml(dn);
     if ($("guideText")._html !== html) {
       $("guideText")._html = html;
@@ -640,6 +726,7 @@
     }
     if (guidedId && !peers.get(guidedId)?.live) {
       guidedId = null;
+      clearGuideRoute();
     }
     syncGuideButton();
     syncGuidePill();
@@ -808,6 +895,7 @@
       history.length = 0; p._tk = null; p.vel = null; p.hasVel = false;
       if (!$("list").hidden) scheduleRenderList();
       updateWho();
+      if (p.id === guidedId) clearGuideRoute();
       return;
     }
     if (wasPrec === 1) { history.length = 0; p._tk = null; } // fresh exact trail
@@ -815,6 +903,7 @@
     if (acc !== null && acc > TRAIL_MAX_ACC) {
       if (!$("list").hidden) scheduleRenderList();
       updateWho();
+      if (p.id === guidedId) maybeRequestGuideRoute(false);
       return;
     }
     const xy = xyFromLL([lng, lat]);
@@ -856,21 +945,11 @@
     }
     if (!$("list").hidden) scheduleRenderList();
     updateWho();
+    if (p.id === guidedId) maybeRequestGuideRoute(false);
   }
   function personPos(p) {
     const base = xyFromLL(p.ll);
     return { x: base.x, y: base.y, a: p.heading ?? -Math.PI / 2 };
-  }
-  function speedOf(p) { return p.hasVel && p.vel ? Math.hypot(p.vel.x, p.vel.y) : null; }
-  function modeLabel(p) {
-    if (p.prec === 1) return "Fuzzy zone";
-    const s = speedOf(p);
-    if (s === null) return "Sharing now";
-    if (s < 0.6) return "Stopped";
-    if (s < 1.8) return "Walking";
-    if (s < 7) return "Cycling";
-    if (s < 16) return "On a scooter";
-    return "Driving";
   }
 
   // ----- canvas geometry -----
@@ -955,6 +1034,62 @@
       X.setLineDash([6, 6]);
     }
     X.lineCap = "round";
+    X.stroke();
+    X.restore();
+  }
+  function isSafeScreenPt(pt) {
+    return !!pt && Number.isFinite(pt[0]) && Number.isFinite(pt[1]) &&
+      pt[0] >= -W * 3 && pt[0] <= W * 4 && pt[1] >= -H * 3 && pt[1] <= H * 4;
+  }
+  function drawGuideRoute(route, fromXY, toXY) {
+    const dk = isDark();
+    const pts = route.coords.map(c => {
+      const xy = xyFromLL(c);
+      return pr(xy.x, xy.y);
+    });
+    if (pts.length < 2) return;
+    const maxJump = Math.max(W, H) * 2.5;
+    X.save();
+    X.lineCap = "round";
+    X.lineJoin = "round";
+    // Fine dotted connectors when pin is > 10 m off the snapped road endpoint
+    if (lastCoords && route.snappedFrom && roughDistM([lastCoords.longitude, lastCoords.latitude], route.snappedFrom) > 10) {
+      const p0 = pr(fromXY.x, fromXY.y);
+      const s0xy = xyFromLL(route.snappedFrom);
+      const s0 = pr(s0xy.x, s0xy.y);
+      if (isSafeScreenPt(p0) && isSafeScreenPt(s0) && Math.hypot(s0[0] - p0[0], s0[1] - p0[1]) <= maxJump) {
+        X.beginPath(); X.moveTo(p0[0], p0[1]); X.lineTo(s0[0], s0[1]);
+        X.strokeStyle = dk ? "rgba(96, 165, 250, 0.72)" : "rgba(37, 99, 235, 0.65)";
+        X.lineWidth = 2; X.setLineDash([2, 4]); X.stroke();
+      }
+    }
+    const gp = getGuidedPeer();
+    if (gp?.ll && route.snappedTo && roughDistM(gp.ll, route.snappedTo) > 10) {
+      const s1xy = xyFromLL(route.snappedTo);
+      const s1 = pr(s1xy.x, s1xy.y);
+      const p1 = pr(toXY.x, toXY.y);
+      if (isSafeScreenPt(s1) && isSafeScreenPt(p1) && Math.hypot(p1[0] - s1[0], p1[1] - s1[1]) <= maxJump) {
+        X.beginPath(); X.moveTo(s1[0], s1[1]); X.lineTo(p1[0], p1[1]);
+        X.strokeStyle = dk ? "rgba(96, 165, 250, 0.72)" : "rgba(37, 99, 235, 0.65)";
+        X.lineWidth = 2; X.setLineDash([2, 4]); X.stroke();
+      }
+    }
+    // Road polyline casing + solid accent stroke (break subpaths on behind-camera jumps)
+    X.setLineDash([]);
+    X.beginPath();
+    let prev = null;
+    for (let i = 0; i < pts.length; i++) {
+      const pt = pts[i];
+      if (!isSafeScreenPt(pt)) { prev = null; continue; }
+      if (!prev || Math.hypot(pt[0] - prev[0], pt[1] - prev[1]) > maxJump) X.moveTo(pt[0], pt[1]);
+      else X.lineTo(pt[0], pt[1]);
+      prev = pt;
+    }
+    X.strokeStyle = dk ? "rgba(15, 20, 27, 0.85)" : "rgba(255, 255, 255, 0.85)";
+    X.lineWidth = 5.5;
+    X.stroke();
+    X.strokeStyle = dk ? "#60a5fa" : "#2563eb";
+    X.lineWidth = 3.5;
     X.stroke();
     X.restore();
   }
@@ -1081,7 +1216,14 @@
     })() : null;
 
     if (meHasFix) {
-      if (guidedPeer) connectorLine(me, personPos(guidedPeer), true);
+      if (guidedPeer) {
+        const gPos = personPos(guidedPeer);
+        if (guideRoute && guideRoute.targetId === guidedPeer.id && prec !== 1 && guidedPeer.prec !== 1 && distTo(gPos) <= ROUTE_MAX_DIST_M) {
+          drawGuideRoute(guideRoute, me, gPos);
+        } else {
+          connectorLine(me, gPos, true);
+        }
+      }
       if (sel?.live && sel !== guidedPeer) connectorLine(me, personPos(sel), false);
     }
 
@@ -1213,7 +1355,7 @@
     const text = { "text-field": ["get", "name"], "text-font": ["Noto Sans Regular"] };
     return {
       version: 8, glyphs: "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
-      sources: { o: { type: "vector", url: "https://tiles.openfreemap.org/planet" } },
+      sources: { o: { type: "vector", url: TILE_JSON_URL } },
       layers: [
         { id: "bg", type: "background", paint: { "background-color": C.land } },
         l("green", "fill", "landcover", { "fill-color": C.park }, { filter: ["match", ["get", "class"], ["grass", "wood"], true, false] }),
@@ -1309,6 +1451,7 @@
     meHasFix = true;
     dirty = true;
     updateSheetInfo();
+    if (guidedId) maybeRequestGuideRoute(false);
     if (firstFix && entered) flyToMe();
   }
   function sendLoc(coords, force = false) {
@@ -1423,18 +1566,12 @@
     const was = sharing || !!shareDeadline;
     sharing = false; shareDeadline = 0; left = 0; prec = 2;
     myNote = ""; myNoteExp = 0; syncNoteUI();
-    window.DriftSocial?.cleanupSentInvites?.();
+    const inviteCleanup = window.DriftSocial?.cleanupSentInvites?.();
     syncSeg(); clock(); releaseWake();
     sendWS({ type: "hide" });
     updateSheetInfo(); updateWho();
     if (showMsg && was) showToast("Location sharing stopped.");
-  }
-  // Pause = Hidden precision: stop sending, but keep the session deadline alive.
-  function pauseSharing() {
-    if (!sharing) return;
-    sharing = false;
-    sendWS({ type: "hide" });
-    clock(); updateSheetInfo(); updateWho();
+    return inviteCleanup;
   }
   function tickClock() {
     if (myNote && myNoteExp && Date.now() >= myNoteExp) {
@@ -1552,13 +1689,6 @@
   $("demo").onclick = () => joinRoom(false);
 
   // ----- people list + selection -----
-  function ago(ts) {
-    if (!ts) return "a while ago";
-    const s = Math.floor((Date.now() - ts) / 1000);
-    if (s < 60) return "just now";
-    if (s < 3600) return `${Math.floor(s / 60)} min ago`;
-    return `${Math.floor(s / 3600)} h ago`;
-  }
   // ----- social UI helpers (restrained, progressive disclosure) -----
   const ICON_USER_PLUS = '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="19" y1="8" x2="19" y2="14"/><line x1="22" y1="11" x2="16" y2="11"/></svg>';
   const ICON_CLOCK = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>';
@@ -1763,7 +1893,6 @@
   function renderFriendsMarkup(snap) {
     if (!snap.ready) return `<div class="social-empty">Loading…</div>`;
     const inRoom = roomPeerUids();
-    const now = Date.now();
     const sections = [];
     if (snap.friendCodeFormatted) {
       sections.push(`<div class="friend-code-bar"><small>Your code</small><button type="button" class="friend-code-chip" data-act="copy-own-code" aria-label="Copy friend code"><span class="code">${escapeHtml(snap.friendCodeFormatted)}</span>${ICON_COPY}</button></div>`);
@@ -2093,9 +2222,12 @@
     if (!sel?.live) return;
     if (guidedId === sel.id) {
       guidedId = null;
+      clearGuideRoute();
     } else {
       guidedId = sel.id;
+      clearGuideRoute();
       frameGuide(sel);
+      maybeRequestGuideRoute(true);
     }
     syncGuideButton();
     syncGuidePill();
@@ -2108,6 +2240,7 @@
   };
   $("guideClear").onclick = () => {
     guidedId = null;
+    clearGuideRoute();
     syncGuideButton();
     syncGuidePill();
     dirty = true;
@@ -2136,6 +2269,8 @@
   });
   seg("seg", i => {
     prec = i; lastPrec = i; dirty = true;
+    if (i === 1) clearGuideRoute();
+    else if (guidedId) maybeRequestGuideRoute(true);
     if (!entered) return;
     if (sharing) sendNow();
     updateSheetInfo();
@@ -2342,7 +2477,14 @@
   };
   $("signOutBtn").onclick = async () => {
     closeSheet();
-    if (entered) leaveRoom();
+    if (entered) {
+      try {
+        await Promise.race([
+          Promise.resolve(leaveRoom()),
+          new Promise(r => setTimeout(r, 2000))
+        ]);
+      } catch (_) { }
+    }
     try {
       await window.DriftAuth?.signOut();
       showToast("Signed out");
@@ -2364,7 +2506,7 @@
   };
   function leaveRoom(opts = {}) {
     const wasRoom = roomCode;
-    stopSharing(false);
+    const stopCleanup = stopSharing(false);
     entered = false; sharing = false; shareDeadline = 0;
     localStorage.removeItem("drift:name");
     localStorage.removeItem("drift:room");
@@ -2376,7 +2518,7 @@
     try { ws?.close(); } catch (_) { }
     ws = null; wsOpen = false;
     window.DriftRelay?.disconnect?.();
-    window.DriftSocial?.cleanupSentInvites?.();
+    const extraCleanup = window.DriftSocial?.cleanupSentInvites?.();
     usingRtdb = false;
     stopWatch(); releaseWake();
     peers.clear();
@@ -2387,6 +2529,7 @@
     closeNotePopover();
     dismissLocationRequest();
     sel = null; guidedId = null;
+    clearGuideRoute();
     $("card").hidden = true; elDirs.hidden = true;
     syncGuideButton();
     syncGuidePill();
@@ -2403,6 +2546,7 @@
     updateWho();
     renderSocialChrome();
     if (!opts.silent) showToast(`Left ${wasRoom}`);
+    return Promise.allSettled([stopCleanup, extraCleanup].filter(Boolean));
   }
 
   // ----- lifecycle -----

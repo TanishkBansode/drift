@@ -5,6 +5,7 @@
   let rtdbMod = null;
   let db = null;
   let active = null;
+  let connectSeq = 0;
 
   async function ensureDb() {
     if (db && rtdbMod) return true;
@@ -22,7 +23,8 @@
     return !!(window.DRIFT_FIREBASE_CONFIG?.databaseURL && window.DriftAuth?.user?.uid);
   }
 
-  async function disconnect() {
+  async function disconnect(bump = true) {
+    if (bump) connectSeq++;
     const cur = active;
     active = null;
     if (!cur) return;
@@ -34,8 +36,11 @@
   }
 
   async function connect({ room, id, uid, name, avatar, onPeers, onLoc, onHide, onRequest, onConn, onError }) {
-    await disconnect();
+    const seq = ++connectSeq;
+    await disconnect(false);
+    if (seq !== connectSeq) return;
     if (!(await ensureDb())) throw new Error("Realtime Database is not configured.");
+    if (seq !== connectSeq) return;
     const peersRef = rtdbMod.ref(db, `rooms/${room}/peers`);
     const peerRef = rtdbMod.ref(db, `rooms/${room}/peers/${id}`);
     const reqsRef = rtdbMod.ref(db, `rooms/${room}/requests`);
