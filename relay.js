@@ -190,8 +190,8 @@
       if (state.avatar) payload.avatar = state.avatar;
       if (state.sharing && state.loc) payload.loc = state.loc;
       try {
-        await rtdbMod.onDisconnect(peerRef).update({ connected: false });
         await rtdbMod.set(peerRef, payload);
+        await rtdbMod.onDisconnect(peerRef).update({ connected: false });
       } catch (err) {
         onError?.(err?.message || "Could not join room.");
       }
