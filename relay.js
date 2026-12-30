@@ -83,13 +83,29 @@
     }
   }
 
-  function onPresencePageHide() {
+  function onPresencePageHide(e) {
     clearTimeout(presenceHideTimer);
     presenceHideTimer = null;
+    if (e?.persisted) {
+      // BFCache navigation: don't tear down room node; pageshow will resync.
+      return;
+    }
     if (presenceUid) writePresence(false);
-    // Best-effort cleanup of this tab's unique room peer node on reload/close.
+    // Best-effort cleanup of this tab's unique room peer node on actual close/reload.
     if (active && rtdbMod) {
       try { rtdbMod.remove(active.peerRef).catch(() => { }); } catch (_) { }
+    }
+  }
+
+  function resyncAfterPageShow() {
+    if (presenceUid && document.visibilityState === "visible" && presenceConnected) {
+      clearTimeout(presenceHideTimer);
+      presenceHideTimer = null;
+      writePresence(true);
+    }
+    if (active && rtdbMod && active.writeSelf) {
+      active.connected = document.visibilityState === "visible";
+      active.writeSelf();
     }
   }
 
@@ -176,6 +192,7 @@
     try { cur.unsubConn?.(); } catch (_) { }
     try { await rtdbMod.onDisconnect(cur.peerRef).cancel(); } catch (_) { }
     try { await rtdbMod.remove(cur.peerRef); } catch (_) { }
+    try { await rtdbMod.remove(cur.myPingRef); } catch (_) { }
     clearActiveConn(cur.id);
   }
 
@@ -223,12 +240,13 @@
       if (state.avatar) payload.avatar = state.avatar;
       if (state.sharing && state.loc) payload.loc = state.loc;
       try {
+        await rtdbMod.onDisconnect(peerRef).remove();
         await rtdbMod.set(peerRef, payload);
-        await rtdbMod.onDisconnect(peerRef).update({ connected: false });
       } catch (err) {
         onError?.(err?.message || "Could not join room.");
       }
     };
+    state.writeSelf = writeSelf;
 
     state.unsubConn = rtdbMod.onValue(connRef, snap => {
       if (active !== state) return;
@@ -327,8 +345,12 @@
   async function sendConnected(isConnected) {
     if (!active || !rtdbMod) return;
     active.connected = !!isConnected;
+    if (active.connected && active.writeSelf) {
+      await active.writeSelf();
+      return;
+    }
     try {
-      await rtdbMod.update(active.peerRef, { connected: active.connected, updatedAt: Date.now() });
+      await rtdbMod.update(active.peerRef, { connected: false, updatedAt: Date.now() });
     } catch (_) { }
   }
 
@@ -398,6 +420,7 @@
     sendLoc, sendHide, sendConnected, sendProfile,
     sendLocationRequest, clearLocationRequest,
     sendRefreshPing, clearRefreshPing,
-    startPresence, stopPresence, watchFriendPresence
+    startPresence, stopPresence, watchFriendPresence,
+    resyncAfterPageShow
   };
 })();

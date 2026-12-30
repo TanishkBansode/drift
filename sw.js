@@ -1,6 +1,6 @@
 // Drift Service Worker: Network-First for HTML/JS/navigation so users always
 // receive the latest deployment when online, falling back to cache only offline.
-const CACHE = "drift-shell-v16";
+const CACHE = "drift-shell-v17";
 const SHELL = [
   "/",
   "/index.html",

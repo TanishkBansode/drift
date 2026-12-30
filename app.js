@@ -410,9 +410,14 @@
   }
   let pendingInvite = null; // { code, secret } from URL hash deep link
   {
+    // Migration: wipe any leftover persistent room keys from localStorage.
+    try {
+      localStorage.removeItem("drift:room");
+      localStorage.removeItem("drift:roomkey");
+    } catch (_) { }
     const hashInvite = parseInvite(location.hash);
-    const storedCode = localStorage.getItem("drift:room") || "";
-    const storedSecret = localStorage.getItem("drift:roomkey") || "";
+    const storedCode = sessionStorage.getItem("drift:room") || "";
+    const storedSecret = sessionStorage.getItem("drift:roomkey") || "";
     roomCode = hashInvite.code || storedCode;
     let initSecret = hashInvite.secret;
     if (!initSecret && storedCode && storedCode === roomCode && secretIsValid(storedSecret)) initSecret = storedSecret;
@@ -752,7 +757,26 @@
       }
       if (isNew && entered && wasFirstSnapshotDone) showToast(`${p.n} joined the room`);
     }
-    for (const id of [...peers.keys()]) if (!seen.has(id)) peers.delete(id);
+    const removedUids = new Set();
+    for (const [id, oldPeer] of [...peers.entries()]) {
+      if (!seen.has(id)) {
+        if (oldPeer.uid) removedUids.add(oldPeer.uid);
+        peers.delete(id);
+      }
+    }
+    if (removedUids.size) {
+      dirty = true;
+      const remainingUids = new Set();
+      for (const p of peers.values()) if (p.uid) remainingUids.add(p.uid);
+      for (const rUid of removedUids) {
+        if (!remainingUids.has(rUid)) {
+          sentInvites.delete(rUid);
+          reqCooldowns.delete(rUid);
+          const rt = reqCooldownTimers.get(rUid);
+          if (rt) { clearTimeout(rt); reqCooldownTimers.delete(rUid); }
+        }
+      }
+    }
     // Disambiguate duplicate display names ("Alex", "Alex (2)") — self counts too.
     const counts = new Map();
     counts.set(myName, 1);
@@ -1893,8 +1917,8 @@
     let secret = parsed.secret
       || (roomSecretB64 && roomSecretCode === roomCode ? roomSecretB64 : "");
     if (!secret) {
-      const storedSecret = localStorage.getItem("drift:roomkey") || "";
-      if ((localStorage.getItem("drift:room") || "") === roomCode && secretIsValid(storedSecret)) secret = storedSecret;
+      const storedSecret = sessionStorage.getItem("drift:roomkey") || "";
+      if ((sessionStorage.getItem("drift:room") || "") === roomCode && secretIsValid(storedSecret)) secret = storedSecret;
     }
     if (!secret && (share || opts.created)) secret = genRoomSecretB64();
     if (!secret) { $("why").textContent = "Paste the full invite link to decrypt locations."; $("roomCode").focus(); return false; }
@@ -1905,8 +1929,8 @@
     pendingInvite = null;
     roomSecretB64 = secret; roomSecretCode = roomCode; roomCryptoKey = key; roomEpoch++;
     localStorage.setItem("drift:name", myName);
-    localStorage.setItem("drift:room", roomCode);
-    localStorage.setItem("drift:roomkey", secret);
+    sessionStorage.setItem("drift:room", roomCode);
+    sessionStorage.setItem("drift:roomkey", secret);
     $("roomCode").value = "";
     try { history.replaceState(null, "", `#room=${roomCode}&k=${secret}`); } catch (_) { }
     connectWS();
@@ -1964,6 +1988,8 @@
   let handoffInfo = null; // { name, mode: "offline" | "no_key" }
   const sentInvites = new Set(); // uids invited during current room session
   const reqCooldowns = new Map(); // uid -> expiresAtMs (60s cooldown)
+  const reqCooldownTimers = new Map(); // uid -> timeoutId
+  let addCodeBusy = false;
 
   function syncNotePresets(val) {
     const trimmed = String(val || "").trim();
@@ -2154,7 +2180,7 @@
       scheduleRenderList();
     }
   }
-  function renderFriendsMarkup(snap) {
+  function renderFriendsRowsMarkup(snap) {
     if (!snap.ready) return `<div class="social-empty">Loading…</div>`;
     const inRoom = roomPeerUids();
     const sections = [];
@@ -2202,7 +2228,6 @@
     if (!snap.requests.length && !snap.online.length && !snap.offline.length) {
       sections.push(`<div class="social-empty">No friends yet.</div>`);
     }
-    sections.push(`<form class="add-code-form" data-act="add-code-form"><input class="field" name="code" maxlength="9" placeholder="Enter friend code" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" aria-label="Friend code"><button type="submit">Add</button></form>`);
     return sections.join("");
   }
   function renderList() {
@@ -2225,7 +2250,26 @@
 
     const body = $("listBody");
     if (listTab === "friends") {
-      body.innerHTML = segHtml + renderFriendsMarkup(snap);
+      // Preserve the Add-by-code form DOM across live presence & peer updates.
+      let segSlot = body.querySelector('[data-slot="seg"]');
+      let rowsSlot = body.querySelector('[data-slot="friends-rows"]');
+      let formSlot = body.querySelector('[data-slot="add-form"]');
+      if (!rowsSlot || !formSlot) {
+        body.innerHTML = `<div data-slot="seg"></div><div data-slot="friends-rows"></div><div data-slot="add-form"><form class="add-code-form" data-act="add-code-form"><input class="field" name="code" maxlength="9" placeholder="Enter friend code" autocomplete="off" autocorrect="off" autocapitalize="characters" spellcheck="false" aria-label="Friend code"><button type="submit">Add</button></form></div>`;
+        segSlot = body.querySelector('[data-slot="seg"]');
+        rowsSlot = body.querySelector('[data-slot="friends-rows"]');
+        formSlot = body.querySelector('[data-slot="add-form"]');
+      }
+      if (segSlot._html !== segHtml) { segSlot._html = segHtml; segSlot.innerHTML = segHtml; }
+      rowsSlot.innerHTML = renderFriendsRowsMarkup(snap);
+      const addForm = formSlot.querySelector("form[data-act=add-code-form]");
+      const addBtn = addForm?.querySelector("button[type=submit]");
+      if (snap.ready) {
+        formSlot.hidden = false;
+        if (addBtn && !addCodeBusy) addBtn.disabled = false;
+      } else {
+        formSlot.hidden = true;
+      }
       return;
     }
 
@@ -2364,7 +2408,12 @@
       if (ok) {
         showToast(`Requested ${tName}'s location`);
         navigator.vibrate?.(8);
-        setTimeout(() => { if (!$("list").hidden && !isTypingIn($("list"))) renderList(); }, 60100);
+        const prevT = reqCooldownTimers.get(tUid);
+        if (prevT) clearTimeout(prevT);
+        reqCooldownTimers.set(tUid, setTimeout(() => {
+          reqCooldownTimers.delete(tUid);
+          if (!$("list").hidden && !isTypingIn($("list"))) renderList();
+        }, 60100));
       } else {
         reqCooldowns.delete(tUid);
         actBtn.disabled = false;
@@ -2385,8 +2434,8 @@
           const key = await deriveRoomKey(newSecret, newCode);
           roomCode = newCode; roomSecretB64 = newSecret; roomSecretCode = newCode; roomCryptoKey = key; roomEpoch++;
           localStorage.setItem("drift:name", myName);
-          localStorage.setItem("drift:room", roomCode);
-          localStorage.setItem("drift:roomkey", newSecret);
+          sessionStorage.setItem("drift:room", roomCode);
+          sessionStorage.setItem("drift:roomkey", newSecret);
           $("roomCode").value = "";
           try { history.replaceState(null, "", `#room=${roomCode}&k=${newSecret}`); } catch (_) { }
           connectWS();
@@ -2423,21 +2472,25 @@
   }
   async function handleAddCodeSubmit(e) {
     const form = e.target.closest("[data-act=add-code-form]");
-    if (!form) return;
+    if (!form || addCodeBusy) return;
     e.preventDefault();
     const input = form.querySelector("input[name=code]");
     const btn = form.querySelector("button[type=submit]");
     const val = (input?.value || "").trim();
     if (!val) { input?.focus(); return; }
+    addCodeBusy = true;
     btn.disabled = true;
     try {
       const res = await window.DriftSocial.addByFriendCode(val);
       showToast(res.status === "accepted" ? `Added ${res.name}` : `Request sent to ${res.name}`);
+      if (input) input.value = "";
       navigator.vibrate?.(8);
       renderList();
     } catch (err) {
-      btn.disabled = false;
       showToast(err.message || "Could not add friend.", true);
+    } finally {
+      addCodeBusy = false;
+      if (btn) btn.disabled = false;
     }
   }
   $("list").addEventListener("click", async e => {
@@ -2663,8 +2716,8 @@
     catch (_) { showToast("Could not decrypt room key.", true); return; }
     roomCode = inv.roomCode; roomSecretB64 = inv.roomSecret; roomSecretCode = roomCode; roomCryptoKey = key; roomEpoch++;
     localStorage.setItem("drift:name", myName);
-    localStorage.setItem("drift:room", roomCode);
-    localStorage.setItem("drift:roomkey", inv.roomSecret);
+    sessionStorage.setItem("drift:room", roomCode);
+    sessionStorage.setItem("drift:roomkey", inv.roomSecret);
     $("roomCode").value = roomCode;
     try { history.replaceState(null, "", `#room=${roomCode}&k=${inv.roomSecret}`); } catch (_) { }
     connectWS();
@@ -2783,25 +2836,36 @@
   function leaveRoom(opts = {}) {
     const wasRoom = roomCode;
     const stopCleanup = stopSharing(false);
-    entered = false; sharing = false; shareDeadline = 0;
-    localStorage.removeItem("drift:name");
-    localStorage.removeItem("drift:room");
-    localStorage.removeItem("drift:roomkey");
+    entered = false; sharing = false; shareDeadline = 0; left = 0;
+    warned300 = false; warned60 = false;
+    pendingShareSend = false; gotFirstPeers = false;
+    lastSent = null; stayAnchor = null;
+    try { localStorage.removeItem("drift:room"); localStorage.removeItem("drift:roomkey"); } catch (_) { }
+    if (!authUser) { try { localStorage.removeItem("drift:name"); } catch (_) { } }
+    try {
+      sessionStorage.removeItem("drift:room");
+      sessionStorage.removeItem("drift:roomkey");
+      sessionStorage.removeItem("drift:activeConn");
+    } catch (_) { }
     roomSecretB64 = ""; roomSecretCode = ""; roomCryptoKey = null; roomEpoch++;
     locEncryptChain = Promise.resolve();
-    try { history.replaceState(null, "", location.pathname); } catch (_) { }
-    clearTimeout(reconnectTimer);
+    try { history.replaceState(null, "", location.pathname + location.search); } catch (_) { }
+    clearTimeout(reconnectTimer); reconnectTimer = null;
+    clearTimeout(listTimer); listTimer = null;
     try { ws?.close(); } catch (_) { }
     ws = null; wsOpen = false;
-    window.DriftRelay?.disconnect?.();
+    const relayCleanup = window.DriftRelay?.disconnect?.();
     const extraCleanup = window.DriftSocial?.cleanupSentInvites?.();
     usingRtdb = false;
     stopWatch(); releaseWake();
     peers.clear();
     sentInvites.clear();
     reqCooldowns.clear();
+    for (const t of reqCooldownTimers.values()) clearTimeout(t);
+    reqCooldownTimers.clear();
     handoffInfo = null;
-    myNote = ""; myNoteExp = 0; syncNoteUI();
+    addCodeBusy = false;
+    myNote = ""; myNoteExp = 0; myNoteAt = 0; syncNoteUI();
     closeNotePopover();
     dismissLocationRequest();
     sel = null; guidedId = null;
@@ -2811,19 +2875,21 @@
     syncGuideButton();
     syncGuidePill();
     closeSheet();
+    $("listBody").innerHTML = "";
     $("dock").hidden = true;
     syncDock();
     X.clearRect(0, 0, W, H);
     roomCode = "";
     if (!authUser) { myName = ""; $("yourName").value = ""; }
     $("roomCode").value = "";
+    $("why").textContent = "";
     syncJoinBtn();
     syncInviteLandingUI();
     $("ask").hidden = false;
     updateWho();
     renderSocialChrome();
     if (!opts.silent) showToast(`Left ${wasRoom}`);
-    return Promise.allSettled([stopCleanup, extraCleanup].filter(Boolean));
+    return Promise.allSettled([stopCleanup, extraCleanup, relayCleanup].filter(Boolean));
   }
 
   // ----- lifecycle -----
@@ -2846,7 +2912,14 @@
     }
   });
   window.addEventListener("pagehide", stopWatch);
-  window.addEventListener("pageshow", () => { if (entered) { ensureWatch(); fastReconnect(); dirty = true; } });
+  window.addEventListener("pageshow", e => {
+    if (e?.persisted) window.DriftRelay?.resyncAfterPageShow?.();
+    if (entered) {
+      ensureWatch(); fastReconnect();
+      map?.resize();
+      dirty = true;
+    }
+  });
   window.addEventListener("online", fastReconnect);
   // Lift the join sheet above the on-screen keyboard (iOS/Android).
   const vv = window.visualViewport;
