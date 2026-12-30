@@ -253,7 +253,9 @@ body.has-invite #reqBanner{top:calc(84px + env(safe-area-inset-top,0px))}
 .note-row-chev{color:var(--dim);display:grid;place-items:center;flex:none}
 #sheetNoteClear{width:30px;height:30px;border-radius:50%;display:grid;place-items:center;font-size:12px;color:var(--dim);flex:none}
 #sheetNoteClear:hover{color:var(--ink);background:var(--line)}
-#cardNote{margin:8px 0 0;padding:7px 10px;border-radius:12px;background:var(--surface-2);border:1px solid var(--line);font-size:13px;color:var(--ink);line-height:1.35;word-break:break-word}
+#cardNote{display:flex;align-items:flex-start;gap:6px;margin:7px 0 0;padding:0 2px;font-size:13px;color:var(--dim);line-height:1.35;word-break:break-word}
+#cardNote svg{flex:none;margin-top:2px;opacity:.75}
+#cardNoteText{color:var(--ink);font-weight:500}
 #dock.note-open{bottom:calc(10px + env(safe-area-inset-bottom,0px) + var(--kb,0px));padding:12px 12px 12px}
 #noteComposer{display:grid;gap:10px}
 .note-comp-head{display:flex;align-items:center;justify-content:space-between;gap:8px}
@@ -276,6 +278,7 @@ body.has-invite #reqBanner{top:calc(84px + env(safe-area-inset-top,0px))}
 #noteInput:focus,#noteInput:focus-visible{box-shadow:none;outline:none}
 #noteSave{width:38px;height:38px;border-radius:50%;background:var(--primary);color:var(--primary-ink);display:grid;place-items:center;flex:none}
 #noteSave:hover{filter:brightness(.94)}
+#noteSave:disabled{opacity:.35;pointer-events:none}
 #onboardSheet{position:fixed;left:max(10px,env(safe-area-inset-left,0px));right:max(10px,env(safe-area-inset-right,0px));bottom:calc(10px + env(safe-area-inset-bottom,0px));margin:auto;max-width:430px;z-index:25;border-radius:26px;padding:16px 16px 14px;box-shadow:var(--shadow-sheet)}
 #onboardSheet .section-label{margin:12px 2px 6px}
 #onboardSheet .section-label:first-of-type{margin-top:4px}
@@ -435,7 +438,7 @@ body.has-invite #toastContainer{top:calc(88px + env(safe-area-inset-top,0px))}
    </div>
    <button id="x" aria-label="Close">✕</button>
   </div>
-  <p id="cardNote" hidden></p>
+  <p id="cardNote" hidden><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg><span id="cardNoteText"></span></p>
   <div class="card-actions">
    <button id="guide" type="button" aria-pressed="false"><i class="follow-dot" aria-hidden="true"></i><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg><span id="guideLabel">Guide</span></button>
    <a id="directions" href="#" target="_blank" rel="noopener" hidden>Open in Maps<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/></svg></a>

@@ -1046,10 +1046,11 @@
 
     meScreenPos = null;
     const renderMe = meHasFix || previewPrec !== null;
-    if (renderMe) {
+    const meDrawData = renderMe ? (() => {
       const mx = meHasFix ? me.x : 0, my = meHasFix ? me.y : 0;
       const m = pr(mx, my), beat = calm ? .4 : T % 2 / 2;
       const drawPrec = previewPrec !== null ? previewPrec : prec;
+      // Draw accuracy halo/ring underneath all pins
       if (drawPrec == 1) {
         let sx = mx + 90, sy = my - 70;
         if (meHasFix && lastCoords) {
@@ -1076,34 +1077,35 @@
           poly([m, ...[-.35, .35].map(o => pr(mx + Math.sin(a + o) * 150, my - Math.cos(a + o) * 150))], "rgba(59,130,246,0.20)");
         }
       }
-      circle(...m, 9, drawPrec === 2 ? "#9ca3af" : "#3b82f6", "#ffffff");
-      pill(m[0], m[1] + 24, drawPrec == 2 ? "Paused" : drawPrec == 1 ? "Fuzzy" : "You");
-      meScreenPos = m;
-      const mn = activeNoteOf(myNote, myNoteExp);
-      if (mn && entered) speechBubble(m[0], m[1] - 14, mn, myNoteAt);
-    }
+      return { m, drawPrec };
+    })() : null;
 
     if (meHasFix) {
       if (guidedPeer) connectorLine(me, personPos(guidedPeer), true);
       if (sel?.live && sel !== guidedPeer) connectorLine(me, personPos(sel), false);
     }
 
-    for (const p of peers.values()) {
-      if (!p.live) continue;
+    // Draw unselected friend pins first, then selected/guided pin, then You on top
+    const livePeers = [...peers.values()].filter(p => p.live).sort((a, b) => {
+      const az = (a === sel || a === guidedPeer) ? 1 : 0;
+      const bz = (b === sel || b === guidedPeer) ? 1 : 0;
+      return az - bz;
+    });
+    for (const p of livePeers) {
       const q = personPos(p), g = pr(q.x, q.y);
       const top = [g[0], g[1] - 34 - (calm ? 0 : Math.sin(T * 3 + p.id.charCodeAt(0)) * 2)];
 
       const stale = Date.now() - p.updatedAt > 90000;
       const pc = stale ? "#8a93a8" : p.color;
+      // Neutral stem/base dot tint so it never clashes with blue/custom avatars
+      const stemColor = isDark()
+        ? (stale ? "rgba(243,244,246,.28)" : "rgba(243,244,246,.55)")
+        : (stale ? "rgba(17,24,39,.24)" : "rgba(17,24,39,.46)");
       if (p.prec === 1) {
         const rp = ringPath(q.x, q.y, 400);
         X.fillStyle = "rgba(111,211,255,.14)"; X.fill(rp);
         X.strokeStyle = "rgba(111,211,255,.6)"; X.lineWidth = 1.5; X.stroke(rp);
       } else {
-        // Trails cached as tapered Path2D buckets, rebuilt only when this key
-        // changes (view / anchor / history / head) — never per frame. History is
-        // lng/lat only; ground metres come from the current anchor, so an anchor
-        // jump cannot leave a phantom point (the old stored-x/y streak bug).
         const hist = p.history || [];
         const tkey = `${viewVer}|${anchorVer}|${hist.length}|${hist.length ? hist[hist.length - 1].t : 0}|${p.prec}|${p.ll ? Math.round(p.ll[0] * 1e5) + "," + Math.round(p.ll[1] * 1e5) : ""}`;
         if (p._tk !== tkey) {
@@ -1129,12 +1131,12 @@
         pill(x2, y, shortLabel);
         hits.push([x2, y, p]); continue;
       }
-      X.fillStyle = "rgba(4,8,20,.28)";
+      X.fillStyle = "rgba(4,8,20,.22)";
       X.beginPath(); X.ellipse(g[0], g[1] + 4, 15, 5, 0, 0, 6.2832); X.fill();
-      circle(...g, 5, pc);
-      X.fillStyle = pc; X.fillRect(g[0] - 1, top[1], 2, g[1] - top[1]);
+      circle(...g, 4.5, stemColor);
+      X.fillStyle = stemColor; X.fillRect(g[0] - 1, top[1], 2, g[1] - top[1]);
       const h = pr(q.x + Math.cos(q.a) * 60, q.y + Math.sin(q.a) * 60), a = Math.atan2(h[1] - g[1], h[0] - g[0]);
-      poly([0, 2.4, -2.4].map((o, i) => [top[0] + Math.cos(a + o) * (i ? 17 : 28), top[1] + Math.sin(a + o) * (i ? 17 : 28)]), pc);
+      poly([0, 2.4, -2.4].map((o, i) => [top[0] + Math.cos(a + o) * (i ? 17 : 28), top[1] + Math.sin(a + o) * (i ? 17 : 28)]), stemColor);
       const avatarStroke = isDark() ? "rgba(255,255,255,.85)" : "rgba(17,24,39,.85)";
       circle(...top, 17, pc, null);
       const aImg = getAvatarImage(p.avatar);
@@ -1167,6 +1169,16 @@
       hits.push([...top, p]);
     }
 
+    // Draw "You" dot, pill, and note bubble ABOVE unselected friends so it stays legible when overlapping
+    if (meDrawData) {
+      const { m, drawPrec } = meDrawData;
+      circle(...m, 9, drawPrec === 2 ? "#9ca3af" : "#3b82f6", "#ffffff");
+      pill(m[0], m[1] + 24, drawPrec == 2 ? "Paused" : drawPrec == 1 ? "Fuzzy" : "You");
+      meScreenPos = m;
+      const mn = activeNoteOf(myNote, myNoteExp);
+      if (mn && entered) speechBubble(m[0], m[1] - 14, mn, myNoteAt);
+    }
+
     syncGuidePill();
 
     if (sel?.live) {
@@ -1183,9 +1195,12 @@
         if (elDirs.href !== href) elDirs.href = href;
       }
       const pNote = activeNoteOf(sel.note, sel.noteExp);
-      const cn = $("cardNote");
-      if (pNote) { cn.hidden = false; if (cn.textContent !== pNote) cn.textContent = pNote; }
-      else { cn.hidden = true; }
+      const cn = $("cardNote"), ct = $("cardNoteText");
+      if (pNote) {
+        cn.hidden = false;
+        const quoted = `\u201C${pNote}\u201D`;
+        if (ct.textContent !== quoted) ct.textContent = quoted;
+      } else { cn.hidden = true; }
     }
   }
 
@@ -1565,6 +1580,12 @@
   function syncNoteCounter() {
     const len = $("noteInput").value.length;
     $("noteCounter").textContent = `${len}/${NOTE_MAX}`;
+    syncNoteSave();
+  }
+  function syncNoteSave() {
+    const trimmed = $("noteInput").value.trim().slice(0, NOTE_MAX);
+    const active = activeNoteOf(myNote, myNoteExp);
+    $("noteSave").disabled = !trimmed || trimmed === active;
   }
   function syncNoteUI() {
     const val = $("sheetNoteVal");
@@ -2438,6 +2459,7 @@
   });
   $("noteComposer").addEventListener("submit", e => {
     e.preventDefault();
+    if ($("noteSave").disabled) return;
     setMyNote($("noteInput").value);
   });
   $("noteClear").onclick = () => setMyNote("");
