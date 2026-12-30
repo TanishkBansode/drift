@@ -5,7 +5,6 @@
   const CODE_CHARS = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
   const CODE_RE = /^[A-Z2-9]{8}$/;
   const DATA_AVATAR_RE = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/=]+$/;
-  const ONLINE_WINDOW_MS = 150000;
   const INVITE_TTL_MS = 3600000; // 1 hour
   const IDB_NAME = "drift-keys";
   const IDB_STORE = "ecdh";
@@ -130,10 +129,12 @@
 
   // ----- state -----
   let fs = null, db = null, uid = null, myKeypair = null, myProfile = null;
-  let unsubs = [], presenceTimer = null, refreshUsersTimer = null;
+  let unsubs = [];
 
   const friendships = new Map();
   const userCache = new Map();
+  const friendPresence = new Map(); // uid -> { online, lastSeenMs }
+  const presenceUnsubs = new Map(); // uid -> unsub()
   const incomingInvites = new Map();
   const rawPendingInvites = new Map();
   const dismissedInvites = new Set();
@@ -142,11 +143,43 @@
   function emit() {
     window.dispatchEvent(new CustomEvent("drift-social"));
   }
+  function clearPresenceListeners() {
+    for (const u of presenceUnsubs.values()) { try { u(); } catch (_) { } }
+    presenceUnsubs.clear();
+    friendPresence.clear();
+  }
+  function syncFriendPresenceListeners() {
+    if (!uid || !window.DriftRelay?.watchFriendPresence) {
+      clearPresenceListeners();
+      return;
+    }
+    const acceptedUids = new Set();
+    for (const rel of friendships.values()) {
+      if (rel.status === "accepted") acceptedUids.add(rel.otherUid);
+    }
+    for (const [fUid, unsub] of [...presenceUnsubs.entries()]) {
+      if (!acceptedUids.has(fUid)) {
+        try { unsub(); } catch (_) { }
+        presenceUnsubs.delete(fUid);
+        friendPresence.delete(fUid);
+      }
+    }
+    for (const fUid of acceptedUids) {
+      if (presenceUnsubs.has(fUid)) continue;
+      const unsub = window.DriftRelay.watchFriendPresence(fUid, st => {
+        if (!uid) return;
+        const prev = friendPresence.get(fUid);
+        friendPresence.set(fUid, st);
+        if (!prev || prev.online !== st.online) emit();
+      });
+      presenceUnsubs.set(fUid, unsub);
+    }
+  }
   function clearState() {
     for (const u of unsubs) { try { u(); } catch (_) { } }
     unsubs = [];
-    clearInterval(presenceTimer); presenceTimer = null;
-    clearInterval(refreshUsersTimer); refreshUsersTimer = null;
+    clearPresenceListeners();
+    window.DriftRelay?.stopPresence?.();
     uid = null; myKeypair = null; myProfile = null;
     friendships.clear();
     userCache.clear();
@@ -162,9 +195,8 @@
     if (typeof v.seconds === "number") return v.seconds * 1000;
     return Number(v) || 0;
   }
-  function isOnline(u) {
-    const ms = u?.lastSeenMs || 0;
-    return ms > 0 && Date.now() - ms < ONLINE_WINDOW_MS;
+  function isOnline(targetUid) {
+    return !!friendPresence.get(targetUid)?.online;
   }
 
   async function ensureFirestore() {
@@ -271,16 +303,6 @@
     emit();
   }
 
-  async function updatePresence() {
-    if (!uid || !myProfile || !db || !fs || document.visibilityState === "hidden") return;
-    try {
-      await fs.updateDoc(fs.doc(db, "users", uid), {
-        lastSeen: fs.serverTimestamp(),
-        updatedAt: fs.serverTimestamp()
-      });
-    } catch (_) { }
-  }
-
   async function initForUser(authUser, localProfile) {
     if (!authUser?.uid || !crypto.subtle) { clearState(); return null; }
     if (uid === authUser.uid && myProfile) return myProfile;
@@ -340,6 +362,7 @@
         fetchList.push(fetchUserProfile(other));
       });
       if (fetchList.length) await Promise.all(fetchList);
+      syncFriendPresenceListeners();
       await processPendingInvites(myUid);
       if (uid === myUid) emit();
     }, () => { }));
@@ -358,8 +381,7 @@
       if (uid === myUid) emit();
     }, () => { }));
 
-    presenceTimer = setInterval(updatePresence, 60000);
-    refreshUsersTimer = setInterval(refreshFriendProfiles, 45000);
+    window.DriftRelay?.startPresence?.(myUid);
     emit();
     return myProfile;
   }
@@ -445,7 +467,7 @@
     if (!uid || !myProfile || !db || !fs) throw new Error("Sign in first.");
     if (statusWith(toUid) !== "accepted") throw new Error("Add them as a friend first.");
     const rec = await fetchUserProfile(toUid, true);
-    const online = isOnline(rec);
+    const online = isOnline(toUid);
     // Strict zero-knowledge fallback: if recipient has no published public key,
     // never write plaintext room key to Firebase — hand back manual link flow.
     if (!rec?.publicKey) {
@@ -506,7 +528,7 @@
         uid: rel.otherUid,
         displayName: p.displayName || "Friend",
         avatar: p.avatar || null,
-        online: isOnline(p),
+        online: isOnline(rel.otherUid),
         hasKey: !!p.publicKey
       };
       if (rel.status === "pending" && rel.requestedBy !== uid) requests.push(item);
@@ -535,7 +557,6 @@
 
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible" && uid) {
-      updatePresence();
       refreshFriendProfiles();
     }
   });

@@ -450,10 +450,17 @@
   let wakeLock = null, gotFirstPeers = false, pendingShareSend = false;
   let locEncryptChain = Promise.resolve(); // serializes encryption so fixes stay in order
   let wid = null, lastCoords = null, meHasFix = false, lastGeoErrorToast = 0, lastSent = null;
+  // Adaptive GPS tracking state: IDLE | ACTIVE | STATIONARY
+  let trackState = "IDLE", stayAnchor = null, stayTimer = null, stationaryTimer = null;
+  let lastGoodAcc = Infinity, lastGoodAccAt = 0, lastPingRespAt = 0;
+  let cardAgeTimer = null, refreshSpinTimer = null, refreshHintTimer = null;
+  let refreshTargetId = null, refreshStartedAt = 0, refreshHintText = "";
+  const refreshCooldowns = new Map(); // peerId -> expiresAtMs
   let sel = null, guidedId = null, hits = [], k = 0;
   let guideRoute = null; // { targetId, coords, distanceM, snappedFrom, snappedTo }
   let routeReqId = 0, lastRouteReqAt = 0, lastRouteFrom = null, lastRouteTo = null, routeWorker = null;
   const TILE_JSON_URL = "https://tiles.openfreemap.org/planet";
+  const ROUTE_MIN_DIST_M = 80;
   const ROUTE_MAX_DIST_M = 5000;
   const ROUTE_REQUERY_MOVE_M = 25;
   const ROUTE_REQUERY_MIN_MS = 4000;
@@ -477,7 +484,8 @@
         const msg = e.data;
         if (!msg || msg.reqId !== routeReqId) return;
         const gp = getGuidedPeer();
-        if (!gp || !meHasFix || !gp.ll || prec === 1 || gp.prec === 1 || distTo(personPos(gp)) > ROUTE_MAX_DIST_M) {
+        const gd = gp && meHasFix ? distTo(personPos(gp)) : Infinity;
+        if (!gp || !meHasFix || !gp.ll || prec === 1 || gp.prec === 1 || gd < ROUTE_MIN_DIST_M || gd > ROUTE_MAX_DIST_M) {
           guideRoute = null; dirty = true; return;
         }
         if (msg.ok && Array.isArray(msg.coords) && msg.coords.length >= 2) {
@@ -508,7 +516,8 @@
   }
   function maybeRequestGuideRoute(force = false) {
     const gp = getGuidedPeer();
-    if (!gp || !gp.ll || !meHasFix || !lastCoords || prec === 1 || gp.prec === 1 || distTo(personPos(gp)) > ROUTE_MAX_DIST_M) {
+    const gd = gp && meHasFix ? distTo(personPos(gp)) : Infinity;
+    if (!gp || !gp.ll || !meHasFix || !lastCoords || prec === 1 || gp.prec === 1 || gd < ROUTE_MIN_DIST_M || gd > ROUTE_MAX_DIST_M) {
       clearGuideRoute();
       return;
     }
@@ -558,13 +567,14 @@
     }
     pill.hidden = false;
     const dn = gp.dn || gp.n;
+    const shortName = firstName(dn);
     renderAvatarEl($("guideAvatar"), gp.avatar, dn, gp.color);
     const hasRoadRoute = meHasFix && guideRoute && guideRoute.targetId === gp.id && Number.isFinite(guideRoute.distanceM);
     const html = meHasFix
       ? (hasRoadRoute
-        ? `${escapeHtml(dn)} · ${ICON_WALK}<span class="n">${fm(guideRoute.distanceM)}</span>`
-        : `${escapeHtml(dn)} · <span class="n">${fm(distTo(personPos(gp)))}</span>`)
-      : escapeHtml(dn);
+        ? `${escapeHtml(shortName)} · ${ICON_WALK}<span class="n">${fm(guideRoute.distanceM)}</span>`
+        : `${escapeHtml(shortName)} · <span class="n">${fm(distTo(personPos(gp)))}</span>`)
+      : escapeHtml(shortName);
     if ($("guideText")._html !== html) {
       $("guideText")._html = html;
       $("guideText").innerHTML = html;
@@ -626,6 +636,10 @@
           if (ep !== roomEpoch) return;
           showIncomingLocationRequest(req);
         },
+        onPing: () => {
+          if (ep !== roomEpoch) return;
+          handleIncomingRefreshPing();
+        },
         onError: msg => showToast(msg || "Room sync error", true)
       }).catch(err => showToast(err?.message || "Could not connect to room.", true));
       return;
@@ -684,15 +698,25 @@
       let p = peers.get(entry.id);
       const isNew = !p;
       if (!p) {
-        p = { id: entry.id, uid: null, n: entry.name || "Friend", dn: entry.name || "Friend", avatar: null, color: colorFor(entry.id), ll: null, updatedAt: 0, live: false, gone: false, prec: 0, acc: null, history: [], vel: null, hasVel: false, heading: -Math.PI / 2 };
+        p = { id: entry.id, uid: null, n: entry.name || "Friend", dn: entry.name || "Friend", avatar: null, color: colorFor(entry.id), ll: null, updatedAt: 0, live: false, gone: false, connected: true, prec: 0, acc: null, history: [], vel: null, hasVel: false, heading: -Math.PI / 2 };
         peers.set(entry.id, p);
       }
       p.uid = typeof entry.uid === "string" ? entry.uid : p.uid;
       p.n = entry.name || p.n;
       const nextAvatar = isSafeAvatarUrl(entry.avatar) ? entry.avatar : null;
       if (p.avatar !== nextAvatar) { p.avatar = nextAvatar; dirty = true; }
-      if (entry.connected === false) { p.gone = true; p.live = false; }
-      else {
+      p.connected = entry.connected !== false;
+      if (entry.connected === false) {
+        if (entry.sharing && entry.loc) {
+          p.gone = false;
+          const ep = roomEpoch, key = roomCryptoKey, fromId = entry.id;
+          if (key) decryptLocBlob(entry.loc, fromId, key)
+            .then(m => { if (ep === roomEpoch && peers.get(fromId) === p) ingestDecrypted(p, m); })
+            .catch(() => { });
+        } else {
+          p.gone = true; p.live = false;
+        }
+      } else {
         p.gone = false;
         if (entry.sharing && entry.loc) {
           // Snapshot carries the peer's last ciphertext; decrypt locally.
@@ -721,8 +745,7 @@
   }
   function afterPeersChanged() {
     if (sel && !peers.get(sel.id)?.live) {
-      sel = null;
-      $("card").hidden = true; elDirs.hidden = true; syncDock();
+      closeCard();
     }
     if (guidedId && !peers.get(guidedId)?.live) {
       guidedId = null;
@@ -733,6 +756,7 @@
     updateWho();
     updateSheetInfo();
     renderSocialChrome();
+    if (entered && sharing) ensureWatch();
     if (!$("list").hidden) scheduleRenderList();
   }
   const isTypingIn = el => !!(el && el.contains(document.activeElement) && document.activeElement?.tagName === "INPUT");
@@ -887,6 +911,7 @@
     p.ll = [lng, lat]; p.updatedAt = updatedAt; p.live = true; p.gone = false;
     p.prec = precIn === 1 ? 1 : 0;
     p.acc = acc;
+    if (p.id === refreshTargetId && updatedAt >= refreshStartedAt) stopRefreshSpin(false);
     dirty = true;
     const history = p.history || (p.history = []);
     if (p.prec === 1) {
@@ -1218,7 +1243,8 @@
     if (meHasFix) {
       if (guidedPeer) {
         const gPos = personPos(guidedPeer);
-        if (guideRoute && guideRoute.targetId === guidedPeer.id && prec !== 1 && guidedPeer.prec !== 1 && distTo(gPos) <= ROUTE_MAX_DIST_M) {
+        const gd = distTo(gPos);
+        if (guideRoute && guideRoute.targetId === guidedPeer.id && prec !== 1 && guidedPeer.prec !== 1 && gd >= ROUTE_MIN_DIST_M && gd <= ROUTE_MAX_DIST_M) {
           drawGuideRoute(guideRoute, me, gPos);
         } else {
           connectorLine(me, gPos, true);
@@ -1300,7 +1326,7 @@
         X.save();
         X.globalAlpha = (1 - ph) * 0.7;
         X.beginPath(); X.arc(top[0], top[1], 21 + ph * 16, 0, Math.PI * 2);
-        X.strokeStyle = pc; X.lineWidth = 2.5; X.stroke();
+        X.strokeStyle = isDark() ? "#60a5fa" : "#3b82f6"; X.lineWidth = 2.5; X.stroke();
         X.restore();
       }
       if (sel === p) circle(...top, 21, null, avatarStroke);
@@ -1328,9 +1354,10 @@
       const dn = sel.dn || sel.n;
       if (elName.textContent !== dn) elName.textContent = dn;
       renderAvatarEl($("cardAvatar"), sel.avatar, dn, sel.color);
-      const stale = Date.now() - sel.updatedAt > 20000;
-      const stateLabel = sel.prec === 1 ? "Approximate" : (stale ? agoShort(sel.updatedAt) : "Live");
-      const txt = !meHasFix ? stateLabel : `${fm(distTo(sp))} away · ${stateLabel}`;
+      $("cardRefresh").hidden = !(sel.live && sel.uid && window.DriftRelay?.isEnabled?.());
+      const stateLabel = sel.prec === 1 ? "Approximate" : (sel.connected !== false && sel.live ? "Live" : agoShort(sel.updatedAt));
+      const baseTxt = !meHasFix ? stateLabel : `${fm(distTo(sp))} away · ${stateLabel}`;
+      const txt = refreshHintText ? `${baseTxt} · ${refreshHintText}` : baseTxt;
       if (elStats._txt !== txt) { elStats._txt = txt; elStats.textContent = txt; }
       if (sel.ll) {
         const href = `https://www.google.com/maps/search/?api=1&query=${sel.ll[1]},${sel.ll[0]}`;
@@ -1458,15 +1485,25 @@
     if (!sharing || prec === 2) return;
     // Consent gate: don't emit the first fix until we've seen who's in the room.
     if (!gotFirstPeers) { pendingShareSend = true; return; }
+    // Don't publish when alone in the room (except explicit forced sends after a peer joins).
+    if (!force && peers.size === 0) return;
     let { latitude: lat, longitude: lng } = coords;
+    const rawLng = lng, rawLat = lat;
     if (prec === 1) { const q = 0.004; lat = Math.round(lat / q) * q; lng = Math.round(lng / q) * q; }
     const now = Date.now();
+    const acc = Number.isFinite(coords.accuracy) ? coords.accuracy : 20;
     if (!force && lastSent) {
-      const sx = (lng - A[0]) * kx(), sy = (A[1] - lat) * 110540;
-      const d = Math.hypot(sx - lastSent.x, sy - lastSent.y), dt = now - lastSent.t;
-      if (d < 12 && !(dt >= 8000 && d >= 3) && dt < 30000) return; // moved ≥12m, or ≥3m after 8s, else 30s heartbeat
+      const disp = roughDistM([lastSent.lng, lastSent.lat], [rawLng, rawLat]);
+      const dt = now - lastSent.t;
+      if (prec === 1) {
+        if (disp <= 100) return;
+      } else {
+        const cleanerLock = lastSent.acc > 25 && acc < lastSent.acc * 0.65 && acc <= 35;
+        const moveThresh = Math.max(15, Math.min(acc * 0.8, 35));
+        if (!cleanerLock && (dt < 4000 || disp <= moveThresh)) return;
+      }
     }
-    lastSent = { x: (lng - A[0]) * kx(), y: (A[1] - lat) * 110540, t: now };
+    lastSent = { lng: rawLng, lat: rawLat, t: now, acc };
     // Encrypt first — plaintext coordinates never leave this device. The
     // throttle baseline above moves synchronously; encryption is queued so
     // rapid fixes can't overtake each other on the wire.
@@ -1485,12 +1522,77 @@
   }
   function sendNow() {
     if (lastCoords) sendLoc(lastCoords, true);
-    else navigator.geolocation?.getCurrentPosition(p => { updateMe(p.coords); sendLoc(p.coords, true); }, () => { }, { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 });
+    else navigator.geolocation?.getCurrentPosition(p => { updateMe(p.coords); sendLoc(p.coords, true); }, () => { }, { enableHighAccuracy: prec === 0, maximumAge: 0, timeout: 15000 });
   }
-  function ensureWatch() {
+  function clearAdaptiveTimers() {
+    clearTimeout(stayTimer); stayTimer = null;
+    clearInterval(stationaryTimer); stationaryTimer = null;
+  }
+  function clearGpsWatch() {
+    if (wid !== null && navigator.geolocation) navigator.geolocation.clearWatch(wid);
+    wid = null;
+  }
+  function stopWatch() {
+    clearGpsWatch();
+    clearAdaptiveTimers();
+    trackState = "IDLE";
+  }
+  function scheduleStaySleep() {
+    clearTimeout(stayTimer);
+    stayTimer = null;
+    if (!stayAnchor || trackState !== "ACTIVE" || prec !== 0 || !sharing || peers.size === 0) return;
+    const rem = Math.max(0, 60000 - (Date.now() - stayAnchor.since));
+    stayTimer = setTimeout(() => {
+      stayTimer = null;
+      if (trackState === "ACTIVE" && sharing && prec === 0 && peers.size > 0 && document.visibilityState === "visible") {
+        enterStationary();
+      }
+    }, rem);
+  }
+  function enterStationary() {
+    clearGpsWatch();
+    clearTimeout(stayTimer); stayTimer = null;
+    trackState = "STATIONARY";
+    clearInterval(stationaryTimer);
+    stationaryTimer = setInterval(() => {
+      if (!sharing || prec !== 0 || peers.size === 0 || document.visibilityState === "hidden") {
+        stopWatch();
+        return;
+      }
+      navigator.geolocation?.getCurrentPosition(
+        p => {
+          if (!stayAnchor) { stayAnchor = { lng: p.coords.longitude, lat: p.coords.latitude, since: Date.now() }; return; }
+          const moved = roughDistM([stayAnchor.lng, stayAnchor.lat], [p.coords.longitude, p.coords.latitude]);
+          if (moved > 45) {
+            updateMe(p.coords);
+            enterActive(p.coords);
+            sendLoc(p.coords, true);
+          }
+        },
+        () => { },
+        { enableHighAccuracy: false, maximumAge: 30000, timeout: 8000 }
+      );
+    }, 60000);
+  }
+  function handleWatchFix(coords) {
+    const now = Date.now();
+    const acc = Number.isFinite(coords.accuracy) ? coords.accuracy : 999;
+    // Spike filter: ignore wild low-accuracy jumps when we recently had a crisp lock.
+    if (acc > 65 && lastGoodAcc < 25 && now - lastGoodAccAt < 60000) return;
+    if (acc < 25) { lastGoodAcc = acc; lastGoodAccAt = now; }
+    updateMe(coords);
+    sendLoc(coords);
+    if (prec === 0 && sharing && peers.size > 0) {
+      if (!stayAnchor || roughDistM([stayAnchor.lng, stayAnchor.lat], [coords.longitude, coords.latitude]) > 30) {
+        stayAnchor = { lng: coords.longitude, lat: coords.latitude, since: now };
+        scheduleStaySleep();
+      }
+    }
+  }
+  function startGpsWatch(highAcc) {
     if (!navigator.geolocation || wid !== null || document.visibilityState === "hidden") return;
     wid = navigator.geolocation.watchPosition(
-      p => { updateMe(p.coords); sendLoc(p.coords); },
+      p => handleWatchFix(p.coords),
       err => {
         const now = Date.now();
         if (now - lastGeoErrorToast > 10000) {
@@ -1498,12 +1600,120 @@
           showToast(err.code === 1 ? "Location is blocked. Allow it in your browser's site settings." : "No location fix yet — check that location is on.", true);
         }
       },
-      { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
+      highAcc
+        ? { enableHighAccuracy: true, maximumAge: 3000, timeout: 15000 }
+        : { enableHighAccuracy: false, maximumAge: 30000, timeout: 15000 }
     );
   }
-  function stopWatch() {
-    if (wid !== null && navigator.geolocation) navigator.geolocation.clearWatch(wid);
-    wid = null;
+  function enterActive(seedCoords = null) {
+    clearInterval(stationaryTimer); stationaryTimer = null;
+    clearGpsWatch();
+    trackState = "ACTIVE";
+    const c = seedCoords || lastCoords;
+    stayAnchor = c ? { lng: c.longitude, lat: c.latitude, since: Date.now() } : null;
+    startGpsWatch(prec === 0);
+    if (prec === 0) scheduleStaySleep();
+  }
+  function ensureWatch() {
+    if (!navigator.geolocation || document.visibilityState === "hidden") return;
+    // Zero-waste guard: alone in room (no other members) -> single initial fix only, no watch.
+    if (peers.size === 0) {
+      stopWatch();
+      if (!meHasFix) {
+        navigator.geolocation.getCurrentPosition(p => updateMe(p.coords), () => { }, { enableHighAccuracy: false, maximumAge: 30000, timeout: 10000 });
+      }
+      return;
+    }
+    // View-only (not sharing): low-power single fix instead of continuous GPS.
+    if (!sharing || prec === 2) {
+      stopWatch();
+      if (!meHasFix) {
+        navigator.geolocation.getCurrentPosition(p => updateMe(p.coords), () => { }, { enableHighAccuracy: true, maximumAge: 10000, timeout: 10000 });
+      }
+      return;
+    }
+    // Fuzzy mode: low-power watchPosition only (never enableHighAccuracy: true).
+    if (prec === 1) {
+      clearAdaptiveTimers();
+      if (trackState !== "ACTIVE" || wid === null) {
+        clearGpsWatch();
+        trackState = "ACTIVE";
+        startGpsWatch(false);
+      }
+      return;
+    }
+    // Exact mode with peers present: resume ACTIVE if IDLE; leave STATIONARY asleep.
+    if (trackState === "STATIONARY") return;
+    if (trackState !== "ACTIVE" || wid === null) {
+      enterActive();
+    }
+  }
+  function handleIncomingRefreshPing() {
+    window.DriftRelay?.clearRefreshPing?.();
+    if (!sharing || prec === 2 || !navigator.geolocation) return;
+    const now = Date.now();
+    if (now - lastPingRespAt < 10000) return;
+    lastPingRespAt = now;
+    navigator.geolocation.getCurrentPosition(
+      p => {
+        updateMe(p.coords);
+        sendLoc(p.coords, true);
+        // Stay asleep if still within the 30 m stayAnchor; only wake if user left the zone.
+        if (trackState === "STATIONARY" && stayAnchor && roughDistM([stayAnchor.lng, stayAnchor.lat], [p.coords.longitude, p.coords.latitude]) > 45) {
+          enterActive(p.coords);
+        }
+      },
+      () => { },
+      { enableHighAccuracy: prec === 0, maximumAge: 0, timeout: 6000 }
+    );
+  }
+  function stopRefreshSpin(timedOut = false) {
+    clearTimeout(refreshSpinTimer); refreshSpinTimer = null;
+    refreshTargetId = null;
+    $("cardRefresh").classList.remove("is-spinning");
+    if (timedOut) {
+      clearTimeout(refreshHintTimer);
+      refreshHintText = "Screen may be off";
+      dirty = true;
+      refreshHintTimer = setTimeout(() => {
+        refreshHintText = "";
+        dirty = true;
+      }, 3000);
+    } else if (refreshHintText) {
+      clearTimeout(refreshHintTimer); refreshHintTimer = null;
+      refreshHintText = "";
+    }
+    dirty = true;
+  }
+  async function sendPeerRefreshPing(p, silent = false) {
+    if (!p?.live || !p.uid || !window.DriftRelay?.sendRefreshPing) return;
+    const now = Date.now();
+    if ((refreshCooldowns.get(p.id) || 0) > now) return;
+    refreshCooldowns.set(p.id, now + 10000);
+    refreshTargetId = p.id;
+    refreshStartedAt = now;
+    if (!silent) {
+      clearTimeout(refreshHintTimer); refreshHintTimer = null;
+      refreshHintText = "";
+      $("cardRefresh").classList.add("is-spinning");
+    }
+    clearTimeout(refreshSpinTimer);
+    refreshSpinTimer = setTimeout(() => {
+      if (refreshTargetId === p.id) stopRefreshSpin(!silent);
+    }, 5000);
+    const ok = await window.DriftRelay.sendRefreshPing(p.uid);
+    if (!ok && refreshTargetId === p.id) stopRefreshSpin(false);
+  }
+  function closeCard() {
+    sel = null;
+    clearInterval(cardAgeTimer); cardAgeTimer = null;
+    stopRefreshSpin(false);
+    $("card").hidden = true;
+    elDirs.hidden = true;
+    $("cardRefresh").hidden = true;
+    syncDock();
+    syncGuidePill();
+    dirty = true;
   }
 
   function fmtLeft(sec) {
@@ -1566,6 +1776,7 @@
     const was = sharing || !!shareDeadline;
     sharing = false; shareDeadline = 0; left = 0; prec = 2;
     myNote = ""; myNoteExp = 0; syncNoteUI();
+    stopWatch();
     const inviteCleanup = window.DriftSocial?.cleanupSentInvites?.();
     syncSeg(); clock(); releaseWake();
     sendWS({ type: "hide" });
@@ -2186,6 +2397,7 @@
   });
   $("list").addEventListener("submit", handleAddCodeSubmit);
   function pick(p, opts = {}) {
+    if (sel?.id !== p.id) stopRefreshSpin(false);
     sel = p;
     if (opts.frame === "guide") frameGuide(p);
     else {
@@ -2199,6 +2411,12 @@
     syncGuidePill();
     if (p.ll) elDirs.href = `https://www.google.com/maps/search/?api=1&query=${p.ll[1]},${p.ll[0]}`;
     elDirs.hidden = false;
+    $("cardRefresh").hidden = !(p.live && p.uid && window.DriftRelay?.isEnabled?.());
+    clearInterval(cardAgeTimer);
+    cardAgeTimer = setInterval(() => { if (sel && !$("card").hidden) dirty = true; }, 5000);
+    if (p.live && p.updatedAt && Date.now() - p.updatedAt > 20000) {
+      sendPeerRefreshPing(p, true);
+    }
     dirty = true;
     navigator.vibrate?.(8);
   }
@@ -2217,7 +2435,8 @@
   $("listShut").onclick = closeSheet;
 
   // ----- dock / sheet controls -----
-  $("x").onclick = () => { sel = null; $("card").hidden = true; elDirs.hidden = true; syncDock(); syncGuidePill(); dirty = true; };
+  $("cardRefresh").onclick = () => { if (sel?.live) sendPeerRefreshPing(sel, false); };
+  $("x").onclick = closeCard;
   elGuide.onclick = () => {
     if (!sel?.live) return;
     if (guidedId === sel.id) {
@@ -2272,7 +2491,11 @@
     if (i === 1) clearGuideRoute();
     else if (guidedId) maybeRequestGuideRoute(true);
     if (!entered) return;
-    if (sharing) sendNow();
+    if (sharing) {
+      trackState = "IDLE";
+      ensureWatch();
+      sendNow();
+    }
     updateSheetInfo();
   });
   seg("dur", (i, b) => {
@@ -2530,7 +2753,8 @@
     dismissLocationRequest();
     sel = null; guidedId = null;
     clearGuideRoute();
-    $("card").hidden = true; elDirs.hidden = true;
+    refreshCooldowns.clear();
+    closeCard();
     syncGuideButton();
     syncGuidePill();
     closeSheet();
@@ -2551,10 +2775,19 @@
 
   // ----- lifecycle -----
   document.addEventListener("visibilitychange", () => {
-    if (document.visibilityState === "hidden") stopWatch();
-    else if (entered) {
-      ensureWatch(); tickClock(); lockWake(); fastReconnect();
-      if (sharing) sendNow();
+    if (document.visibilityState === "hidden") {
+      stopWatch();
+      if (entered) window.DriftRelay?.sendConnected?.(false);
+    } else if (entered) {
+      window.DriftRelay?.sendConnected?.(true);
+      tickClock(); lockWake(); fastReconnect();
+      if (navigator.geolocation) {
+        navigator.geolocation.getCurrentPosition(p => {
+          updateMe(p.coords);
+          if (sharing) sendLoc(p.coords, true);
+        }, () => { }, { enableHighAccuracy: sharing && prec === 0, maximumAge: 0, timeout: 8000 });
+      }
+      ensureWatch();
       dirty = true;
     }
   });

@@ -519,11 +519,16 @@ function routeAcrossSegments(tileEntries, from, to) {
   }
   rawCoords.reverse();
 
+  // Include off-road connector segments so reported distance is never less than straight-line.
+  const connFromM = haversineM(from[0], from[1], bestFrom.lng, bestFrom.lat);
+  const connToM = haversineM(bestTo.lng, bestTo.lat, to[0], to[1]);
+  const totalDistanceM = connFromM + distanceM + connToM;
+
   const coords = dpSimplify(rawCoords, SIMPLIFY_EPS_M);
   return {
     ok: true,
     coords,
-    distanceM,
+    distanceM: totalDistanceM,
     snappedFrom: [bestFrom.lng, bestFrom.lat],
     snappedTo: [bestTo.lng, bestTo.lat]
   };

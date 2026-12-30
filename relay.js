@@ -1,11 +1,20 @@
 // Drift serverless relay backed by Firebase Realtime Database.
 // Carries ONLY opaque AES-256-GCM ciphertext blobs (`loc`) for location + notes,
-// and minimal nudge metadata (`requests`: fromUid, fromName, toUid, ts).
+// minimal nudge/ping metadata (`requests`, `pings`), and online presence (`/presence/{uid}`).
 (() => {
   let rtdbMod = null;
   let db = null;
   let active = null;
   let connectSeq = 0;
+
+  // Global user presence state (independent of room membership)
+  let presenceUid = null;
+  let presenceRef = null;
+  let presenceUnsubConn = null;
+  let presenceHideTimer = null;
+  let presenceConnected = false;
+  let presenceSeq = 0;
+  let presenceBound = false;
 
   async function ensureDb() {
     if (db && rtdbMod) return true;
@@ -23,6 +32,113 @@
     return !!(window.DRIFT_FIREBASE_CONFIG?.databaseURL && window.DriftAuth?.user?.uid);
   }
 
+  // ----- Instant RTDB presence (/presence/{uid}) -----
+  async function writePresence(online) {
+    if (!presenceUid || !presenceRef || !rtdbMod) return;
+    const ts = rtdbMod.serverTimestamp();
+    try {
+      if (online) {
+        await rtdbMod.onDisconnect(presenceRef).set({ online: false, lastSeen: ts });
+      }
+      await rtdbMod.set(presenceRef, { online: !!online, lastSeen: ts });
+    } catch (_) { }
+  }
+
+  function onPresenceVisibility() {
+    if (!presenceUid) return;
+    if (document.visibilityState === "hidden") {
+      clearTimeout(presenceHideTimer);
+      presenceHideTimer = setTimeout(() => {
+        presenceHideTimer = null;
+        if (document.visibilityState === "hidden" && presenceUid) {
+          writePresence(false);
+        }
+      }, 5000);
+    } else {
+      clearTimeout(presenceHideTimer);
+      presenceHideTimer = null;
+      if (presenceConnected) writePresence(true);
+    }
+  }
+
+  function onPresencePageHide() {
+    clearTimeout(presenceHideTimer);
+    presenceHideTimer = null;
+    if (presenceUid) writePresence(false);
+  }
+
+  function bindPresenceEvents() {
+    if (presenceBound) return;
+    presenceBound = true;
+    document.addEventListener("visibilitychange", onPresenceVisibility);
+    window.addEventListener("pagehide", onPresencePageHide);
+  }
+
+  async function startPresence(uid) {
+    if (!uid || !window.DRIFT_FIREBASE_CONFIG?.databaseURL) return;
+    if (presenceUid === uid && presenceUnsubConn) return;
+    await stopPresence();
+    const seq = ++presenceSeq;
+    if (!(await ensureDb())) return;
+    if (seq !== presenceSeq) return;
+
+    presenceUid = uid;
+    presenceRef = rtdbMod.ref(db, `presence/${uid}`);
+    bindPresenceEvents();
+
+    const connRef = rtdbMod.ref(db, ".info/connected");
+    presenceUnsubConn = rtdbMod.onValue(connRef, snap => {
+      if (seq !== presenceSeq) return;
+      presenceConnected = !!snap.val();
+      if (presenceConnected && document.visibilityState === "visible") {
+        clearTimeout(presenceHideTimer);
+        presenceHideTimer = null;
+        writePresence(true);
+      }
+    });
+  }
+
+  async function stopPresence() {
+    presenceSeq++;
+    clearTimeout(presenceHideTimer);
+    presenceHideTimer = null;
+    const oldUnsub = presenceUnsubConn;
+    const oldRef = presenceRef;
+    presenceUnsubConn = null;
+    presenceConnected = false;
+    presenceUid = null;
+    presenceRef = null;
+    try { oldUnsub?.(); } catch (_) { }
+    if (oldRef && rtdbMod) {
+      try { await rtdbMod.onDisconnect(oldRef).cancel(); } catch (_) { }
+      try { await rtdbMod.set(oldRef, { online: false, lastSeen: rtdbMod.serverTimestamp() }); } catch (_) { }
+    }
+  }
+
+  function watchFriendPresence(friendUid, cb) {
+    if (!friendUid || !window.DRIFT_FIREBASE_CONFIG?.databaseURL) return () => { };
+    let cancelled = false;
+    let unsub = null;
+    ensureDb().then(ok => {
+      if (!ok || cancelled || !rtdbMod || !db) return;
+      const pRef = rtdbMod.ref(db, `presence/${friendUid}`);
+      unsub = rtdbMod.onValue(pRef, snap => {
+        if (cancelled) return;
+        const val = snap.val();
+        cb({
+          online: !!val?.online,
+          lastSeenMs: typeof val?.lastSeen === "number" ? val.lastSeen : 0
+        });
+      }, () => { });
+    }).catch(() => { });
+    return () => {
+      cancelled = true;
+      try { unsub?.(); } catch (_) { }
+      unsub = null;
+    };
+  }
+
+  // ----- Ephemeral Room Relay (/rooms/{room}) -----
   async function disconnect(bump = true) {
     if (bump) connectSeq++;
     const cur = active;
@@ -30,12 +146,13 @@
     if (!cur) return;
     try { cur.unsubPeers?.(); } catch (_) { }
     try { cur.unsubReqs?.(); } catch (_) { }
+    try { cur.unsubPings?.(); } catch (_) { }
     try { cur.unsubConn?.(); } catch (_) { }
     try { await rtdbMod.onDisconnect(cur.peerRef).cancel(); } catch (_) { }
     try { await rtdbMod.remove(cur.peerRef); } catch (_) { }
   }
 
-  async function connect({ room, id, uid, name, avatar, onPeers, onLoc, onHide, onRequest, onConn, onError }) {
+  async function connect({ room, id, uid, name, avatar, onPeers, onLoc, onHide, onRequest, onPing, onConn, onError }) {
     const seq = ++connectSeq;
     await disconnect(false);
     if (seq !== connectSeq) return;
@@ -44,17 +161,20 @@
     const peersRef = rtdbMod.ref(db, `rooms/${room}/peers`);
     const peerRef = rtdbMod.ref(db, `rooms/${room}/peers/${id}`);
     const reqsRef = rtdbMod.ref(db, `rooms/${room}/requests`);
+    const myPingRef = rtdbMod.ref(db, `rooms/${room}/pings/${uid}`);
     const connRef = rtdbMod.ref(db, ".info/connected");
 
     const state = {
-      room, id, uid, peerRef, peersRef, reqsRef,
+      room, id, uid, peerRef, peersRef, reqsRef, myPingRef,
       name: String(name || "Friend").trim().slice(0, 40) || "Friend",
       avatar: avatar || null,
       sharing: false,
+      connected: document.visibilityState === "visible",
       loc: null,
       lastLocs: new Map(),
       lastSharing: new Map(),
-      seenReqs: new Set()
+      seenReqs: new Set(),
+      lastPingAt: 0
     };
     active = state;
 
@@ -64,13 +184,13 @@
         uid,
         name: state.name,
         sharing: state.sharing,
-        connected: true,
+        connected: state.connected,
         updatedAt: Date.now()
       };
       if (state.avatar) payload.avatar = state.avatar;
       if (state.sharing && state.loc) payload.loc = state.loc;
       try {
-        await rtdbMod.onDisconnect(peerRef).remove();
+        await rtdbMod.onDisconnect(peerRef).update({ connected: false });
         await rtdbMod.set(peerRef, payload);
       } catch (err) {
         onError?.(err?.message || "Could not join room.");
@@ -124,7 +244,6 @@
       for (const [reqId, r] of Object.entries(val)) {
         if (!r || r.toUid !== uid || state.seenReqs.has(reqId)) continue;
         state.seenReqs.add(reqId);
-        // Clean up stale (>2m) nudges automatically
         if (now - (r.ts || 0) > 120000) {
           rtdbMod.remove(rtdbMod.ref(db, `rooms/${room}/requests/${reqId}`)).catch(() => { });
           continue;
@@ -136,6 +255,20 @@
           ts: r.ts || now
         });
       }
+    }, () => { });
+
+    // Listen to on-demand refresh pings addressed to this user (zero coordinates).
+    state.unsubPings = rtdbMod.onValue(myPingRef, snap => {
+      if (active !== state) return;
+      const p = snap.val();
+      if (!p || !p.by || typeof p.at !== "number") return;
+      if (p.at <= state.lastPingAt) return;
+      state.lastPingAt = p.at;
+      if (Date.now() - p.at > 15000) {
+        rtdbMod.remove(myPingRef).catch(() => { });
+        return;
+      }
+      onPing?.({ by: p.by, at: p.at });
     }, () => { });
   }
 
@@ -154,6 +287,14 @@
     active.loc = null;
     try {
       await rtdbMod.update(active.peerRef, { loc: null, sharing: false, updatedAt: Date.now() });
+    } catch (_) { }
+  }
+
+  async function sendConnected(isConnected) {
+    if (!active || !rtdbMod) return;
+    active.connected = !!isConnected;
+    try {
+      await rtdbMod.update(active.peerRef, { connected: active.connected, updatedAt: Date.now() });
     } catch (_) { }
   }
 
@@ -197,9 +338,32 @@
     } catch (_) { }
   }
 
+  async function sendRefreshPing(targetUid) {
+    if (!active || !rtdbMod || !targetUid || targetUid === active.uid) return false;
+    const pingRef = rtdbMod.ref(db, `rooms/${active.room}/pings/${targetUid}`);
+    try {
+      await rtdbMod.set(pingRef, {
+        by: active.uid,
+        at: rtdbMod.serverTimestamp()
+      });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  async function clearRefreshPing() {
+    if (!active || !rtdbMod) return;
+    try {
+      await rtdbMod.remove(active.myPingRef);
+    } catch (_) { }
+  }
+
   window.DriftRelay = {
     isEnabled, connect, disconnect,
-    sendLoc, sendHide, sendProfile,
-    sendLocationRequest, clearLocationRequest
+    sendLoc, sendHide, sendConnected, sendProfile,
+    sendLocationRequest, clearLocationRequest,
+    sendRefreshPing, clearRefreshPing,
+    startPresence, stopPresence, watchFriendPresence
   };
 })();
