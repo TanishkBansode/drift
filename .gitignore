@@ -5,3 +5,5 @@ laptop.png
 *.log
 .firebase/
 firebase-debug.log*
+screenshots/app-store/
+screenshots/raw/

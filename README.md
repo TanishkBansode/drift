@@ -5,6 +5,10 @@
   <p><a href="https://drift-live-tb849.web.app">drift-live-tb849.web.app</a></p>
 </div>
 
+<p align="center">
+  <img src="screenshots/preview-deck.png" alt="Drift screenshots" width="100%" />
+</p>
+
 ## Run locally
 
 ```bash
