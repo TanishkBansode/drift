@@ -812,6 +812,7 @@ function scheduleTileFetch(tpl, z, x, y) {
       lruSetTile(key, decoded || []);
       knownTiles.add(key);
     }
+    onCenterProgress();
     return key;
   })();
   inFlightTiles.set(key, p);
@@ -837,10 +838,18 @@ function gridTiles(center, z, radius) {
 }
 
 function warmTileSpecs(center, tpl) {
-  const specs = [];
-  for (const t of gridTiles(center, 11, 1)) specs.push({ ...t, key: tileKeyFor(tpl, t.z, t.x, t.y) });
-  for (const t of gridTiles(center, 14, 1)) specs.push({ ...t, key: tileKeyFor(tpl, t.z, t.x, t.y) });
-  return specs;
+  // Prioritize detailed local data: center z14 first, then its neighboring z14
+  // tiles, then broad z11 context. This gets useful POI/road results on screen
+  // without waiting behind nine lower-detail area tiles.
+  const byCenter = z => {
+    const cx = lngToTileX(center[0], z), cy = latToTileY(center[1], z);
+    return gridTiles(center, z, 1).sort((a, b) => {
+      const da = Math.max(Math.abs(a.x - cx), Math.abs(a.y - cy));
+      const db = Math.max(Math.abs(b.x - cx), Math.abs(b.y - cy));
+      return da - db || Math.hypot(a.x - cx, a.y - cy) - Math.hypot(b.x - cx, b.y - cy);
+    }).map(t => ({ ...t, key: tileKeyFor(tpl, t.z, t.x, t.y) }));
+  };
+  return [...byCenter(14), ...byCenter(11)];
 }
 
 function innerTileSpecs(center, tpl) {
@@ -900,6 +909,20 @@ function startWarmCenter(center, tileJsonUrl) {
     emitStatus();
   });
   return p;
+}
+
+function onCenterProgress() {
+  const q = activeQuery;
+  if (!q || q.phase !== "waiting-inner" || q.partialSent) return;
+  const st = templateStates.get(normalizeTileJsonUrl(q.tileJsonUrl));
+  if (!st || st.status !== "ok" || !st.template) return;
+  const centerTile = gridTiles(q.center, 14, 0)[0];
+  if (!centerTile || !knownTiles.has(tileKeyFor(st.template, 14, centerTile.x, centerTile.y))) return;
+  q.partialSent = true;
+  const ev = evaluateQuery(q);
+  // Render the first center-tile matches immediately while adjacent tiles,
+  // broader areas, and any needed expansion continue warming.
+  emitResults(q, ev.results, true, false);
 }
 
 function onCenterSettled() {
