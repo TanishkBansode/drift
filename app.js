@@ -390,6 +390,22 @@
     const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: raw.slice(0, 12), additionalData: _enc.encode("drift-loc-v1:" + fromId) }, key, raw.slice(12));
     return JSON.parse(_dec.decode(pt));
   }
+  // Meetup destination blobs reuse the exact room AES-GCM helper (same key,
+  // AAD bound to the author uid) and split the combined wire blob into the
+  // { iv, ct } envelope stored at /rooms/{room}/dest. No plaintext leaves here.
+  async function encryptDestBlob(payload, uid, key) {
+    const combined = await encryptLocBlob(payload, uid, key);
+    const raw = b64urlDecode(combined);
+    return { iv: b64urlEncode(raw.slice(0, 12)), ct: b64urlEncode(raw.slice(12)) };
+  }
+  async function decryptDestBlob(env, key) {
+    const iv = b64urlDecode(env.iv);
+    const ct = b64urlDecode(env.ct);
+    if (iv.length !== 12 || ct.length < 17) throw new Error("bad dest envelope");
+    const out = new Uint8Array(iv.length + ct.length);
+    out.set(iv); out.set(ct, iv.length);
+    return decryptLocBlob(b64urlEncode(out), env.by, key);
+  }
   function ingestDecrypted(p, m) {
     if (!m || !Number.isFinite(m.lat) || !Number.isFinite(m.lng) || m.lat < -90 || m.lat > 90 || m.lng < -180 || m.lng > 180) return;
     // Drop stale/replayed fixes: a relayed older ciphertext must not move a pin backwards.
@@ -468,24 +484,82 @@
   let refreshTargetId = null, refreshStartedAt = 0, refreshHintText = "";
   const refreshCooldowns = new Map(); // peerId -> expiresAtMs
   let sel = null, guidedId = null, hits = [], k = 0;
-  let guideRoute = null; // { targetId, coords, distanceM, snappedFrom, snappedTo }
-  let routeReqId = 0, lastRouteReqAt = 0, lastRouteFrom = null, lastRouteTo = null, routeWorker = null;
+  let activeRoute = null; // { targetKey, targetType, targetId, coords, distanceM, snappedFrom, snappedTo }
+  let routeReqId = 0, lastRouteReqAt = 0, lastRouteFrom = null, lastRouteTo = null, lastRouteKey = null, routeWorker = null;
   const TILE_JSON_URL = "https://tiles.openfreemap.org/planet";
   const ROUTE_MIN_DIST_M = 80;
   const ROUTE_MAX_DIST_M = 5000;
   const ROUTE_REQUERY_MOVE_M = 25;
   const ROUTE_REQUERY_MIN_MS = 4000;
   const ICON_WALK = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-2px;margin-right:2px"><circle cx="13" cy="4" r="2"/><path d="m7 21 3-6 2 2 1 4"/><path d="m10 15 1.5-5.5L15 12l3 1"/><path d="m9 11 2.5-1.5"/></svg>';
+  const ICON_FLAG = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 21V4"/><path d="M5 4h11l-2 4 2 4H5"/></svg>';
+  const ICON_NAV = '<svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" style="vertical-align:-1px;margin-right:2px"><polygon points="3 11 22 2 13 21 11 13 3 11"/></svg>';
+  const DEST_TTL_MS = 12 * 3600 * 1000;
+  const ARRIVE_ENTER_M = 65;
+  const ARRIVE_LEAVE_M = 100;
+  const DEST_LABEL_MAX = 40;
+  let roomDest = null; // { lat, lng, label, setByUid, setByName, setAt }
+  let destEnvelopeKey = "";
+  let gotFirstDest = false, destHydrated = false, destSeq = 0, destLocalClear = false;
+  const arrivedByUid = new Map(); // member key (uid or peer id) -> boolean
+  let destPickerOpen = false, destPickedLL = null, destLabelTouched = false, destSuggestedLabel = "";
+  let destHit = null, destCrossPoint = null;
+  let longPressTimer = null, longPressStart = null;
+  let suppressMapClickUntil = 0;
+  let arrivalNeedsBaseline = true;
+  let destApplySeq = 0;
   function roughDistM(a, b) {
     const cosLat = Math.cos(((a[1] + b[1]) * 0.5) * Math.PI / 180);
     return Math.hypot((b[0] - a[0]) * 111320 * cosLat, (b[1] - a[1]) * 110540);
   }
-  function clearGuideRoute() {
+  const myUid = () => authUser?.uid || "";
+  const selfDestKey = () => authUser?.uid || "me";
+  function youArrived() { return arrivedByUid.get(selfDestKey()) === true; }
+  function destTargetKey() {
+    return roomDest ? `dest:${roomDest.setAt}:${roomDest.lat.toFixed(5)},${roomDest.lng.toFixed(5)}` : "";
+  }
+  function destDistM() {
+    if (!roomDest || !lastCoords) return Infinity;
+    return roughDistM([lastCoords.longitude, lastCoords.latitude], [roomDest.lng, roomDest.lat]);
+  }
+  function isModalSheetOpen() {
+    return !$("sheet").hidden || !$("profileSheet").hidden || !$("list").hidden || !$("onboardSheet").hidden;
+  }
+  function uiOverlayOpen() {
+    return !$("card").hidden || !$("destCard").hidden || !$("noteComposer").hidden || !$("destPicker").hidden || isModalSheetOpen();
+  }
+  // Single shared route target resolver: person Guide > room destination > none.
+  function getRouteTarget() {
+    if (!entered || !meHasFix || !lastCoords) return null;
+    const gp = getGuidedPeer();
+    if (gp) {
+      if (!gp.ll) return null;
+      const pos = personPos(gp);
+      const distM = distTo(pos);
+      return {
+        key: `peer:${gp.id}`, type: "peer", id: gp.id, peer: gp,
+        toLL: [gp.ll[0], gp.ll[1]], toXY: pos, distM,
+        roadEligible: prec !== 1 && gp.prec !== 1 && distM >= ROUTE_MIN_DIST_M && distM <= ROUTE_MAX_DIST_M
+      };
+    }
+    if (roomDest) {
+      const distM = destDistM();
+      if (!Number.isFinite(distM) || distM <= ARRIVE_ENTER_M) return null;
+      return {
+        key: destTargetKey(), type: "dest", id: "dest",
+        toLL: [roomDest.lng, roomDest.lat], toXY: xyFromLL([roomDest.lng, roomDest.lat]), distM,
+        roadEligible: prec !== 1 && distM >= ROUTE_MIN_DIST_M && distM <= ROUTE_MAX_DIST_M
+      };
+    }
+    return null;
+  }
+  function clearRoute() {
     routeReqId++;
     lastRouteReqAt = 0;
     lastRouteFrom = null;
     lastRouteTo = null;
-    if (guideRoute) { guideRoute = null; dirty = true; }
+    lastRouteKey = null;
+    if (activeRoute) { activeRoute = null; dirty = true; }
   }
   function ensureRouteWorker() {
     if (routeWorker || typeof Worker === "undefined") return routeWorker;
@@ -494,21 +568,20 @@
       routeWorker.onmessage = e => {
         const msg = e.data;
         if (!msg || msg.reqId !== routeReqId) return;
-        const gp = getGuidedPeer();
-        const gd = gp && meHasFix ? distTo(personPos(gp)) : Infinity;
-        if (!gp || !meHasFix || !gp.ll || prec === 1 || gp.prec === 1 || gd < ROUTE_MIN_DIST_M || gd > ROUTE_MAX_DIST_M) {
-          guideRoute = null; dirty = true; return;
-        }
+        const target = getRouteTarget();
+        if (!target || !target.roadEligible) { activeRoute = null; dirty = true; return; }
         if (msg.ok && Array.isArray(msg.coords) && msg.coords.length >= 2) {
-          guideRoute = {
-            targetId: gp.id,
+          activeRoute = {
+            targetKey: target.key,
+            targetType: target.type,
+            targetId: target.id,
             coords: msg.coords,
             distanceM: msg.distanceM,
             snappedFrom: msg.snappedFrom,
             snappedTo: msg.snappedTo
           };
         } else {
-          guideRoute = null;
+          activeRoute = null; // worker fallback -> straight dashed line
         }
         dirty = true;
       };
@@ -516,43 +589,39 @@
         e?.preventDefault?.();
         try { routeWorker?.terminate(); } catch (_) { }
         routeWorker = null;
-        guideRoute = null;
+        activeRoute = null;
         dirty = true;
       };
-      routeWorker.onmessageerror = () => { guideRoute = null; dirty = true; };
+      routeWorker.onmessageerror = () => { activeRoute = null; dirty = true; };
     } catch (_) {
       routeWorker = null;
     }
     return routeWorker;
   }
-  function maybeRequestGuideRoute(force = false) {
-    const gp = getGuidedPeer();
-    const gd = gp && meHasFix ? distTo(personPos(gp)) : Infinity;
-    if (!gp || !gp.ll || !meHasFix || !lastCoords || prec === 1 || gp.prec === 1 || gd < ROUTE_MIN_DIST_M || gd > ROUTE_MAX_DIST_M) {
-      clearGuideRoute();
+  function maybeRequestRoute(force = false) {
+    const target = getRouteTarget();
+    if (!target || !target.roadEligible) {
+      clearRoute();
       return;
     }
     const from = [lastCoords.longitude, lastCoords.latitude];
-    const to = [gp.ll[0], gp.ll[1]];
+    const to = target.toLL;
     const now = Date.now();
-    const sameTarget = lastRouteFrom && lastRouteTo && guideRoute?.targetId === gp.id;
+    const sameTarget = lastRouteKey === target.key && lastRouteFrom && lastRouteTo;
     if (!force && sameTarget) {
       const movedFrom = roughDistM(lastRouteFrom, from);
       const movedTo = roughDistM(lastRouteTo, to);
       if (now - lastRouteReqAt < ROUTE_REQUERY_MIN_MS || (movedFrom <= ROUTE_REQUERY_MOVE_M && movedTo <= ROUTE_REQUERY_MOVE_M)) {
         return;
       }
-    } else if (!force && lastRouteReqAt && now - lastRouteReqAt < ROUTE_REQUERY_MIN_MS && lastRouteFrom && lastRouteTo) {
-      const movedFrom = roughDistM(lastRouteFrom, from);
-      const movedTo = roughDistM(lastRouteTo, to);
-      if (movedFrom <= ROUTE_REQUERY_MOVE_M && movedTo <= ROUTE_REQUERY_MOVE_M) return;
     }
     const w = ensureRouteWorker();
-    if (!w) return;
+    if (!w) { if (activeRoute) { activeRoute = null; dirty = true; } return; }
     const reqId = ++routeReqId;
     lastRouteReqAt = now;
     lastRouteFrom = from;
     lastRouteTo = to;
+    lastRouteKey = target.key;
     w.postMessage({ reqId, from, to, tileJsonUrl: TILE_JSON_URL });
   }
   let viewVer = 0, dirty = true, mapMoving = false, lastDraw = 0;
@@ -570,26 +639,50 @@
     elGuideLabel.textContent = active ? "Guiding" : "Guide";
   }
   function syncGuidePill() {
-    const pill = $("guidePill");
-    const gp = getGuidedPeer();
-    if (!entered || !gp || !$("card").hidden || !$("noteComposer").hidden) {
+    const pill = $("guidePill"), dpill = $("destPill");
+    const gp = entered ? getGuidedPeer() : null;
+    const blocked = !entered || uiOverlayOpen();
+    if (blocked || !gp) {
       pill.hidden = true;
+    } else {
+      pill.hidden = false;
+      const dn = gp.dn || gp.n;
+      const shortName = firstName(dn);
+      renderAvatarEl($("guideAvatar"), gp.avatar, dn, gp.color);
+      const hasRoadRoute = meHasFix && activeRoute && activeRoute.targetKey === `peer:${gp.id}` && Number.isFinite(activeRoute.distanceM);
+      const html = meHasFix
+        ? (hasRoadRoute
+          ? `${escapeHtml(shortName)} · ${ICON_WALK}<span class="n">${fm(activeRoute.distanceM)}</span>`
+          : `${escapeHtml(shortName)} · <span class="n">${fm(distTo(personPos(gp)))}</span>`)
+        : escapeHtml(shortName);
+      if ($("guideText")._html !== html) {
+        $("guideText")._html = html;
+        $("guideText").innerHTML = html;
+      }
+    }
+    if (blocked || gp || !roomDest) {
+      dpill.hidden = true;
       return;
     }
-    pill.hidden = false;
-    const dn = gp.dn || gp.n;
-    const shortName = firstName(dn);
-    renderAvatarEl($("guideAvatar"), gp.avatar, dn, gp.color);
-    const hasRoadRoute = meHasFix && guideRoute && guideRoute.targetId === gp.id && Number.isFinite(guideRoute.distanceM);
-    const html = meHasFix
-      ? (hasRoadRoute
-        ? `${escapeHtml(shortName)} · ${ICON_WALK}<span class="n">${fm(guideRoute.distanceM)}</span>`
-        : `${escapeHtml(shortName)} · <span class="n">${fm(distTo(personPos(gp)))}</span>`)
-      : escapeHtml(shortName);
-    if ($("guideText")._html !== html) {
-      $("guideText")._html = html;
-      $("guideText").innerHTML = html;
+    dpill.hidden = false;
+    const stats = destStats();
+    const rawLabel = roomDest.label;
+    const label = rawLabel.length > 24 ? rawLabel.slice(0, 23) + "…" : rawLabel;
+    const ratio = stats.total > 0 ? ` · ${stats.arrived}/${stats.total}` : "";
+    const arrived = stats.youArrived;
+    let metaHtml = "";
+    if (arrived) {
+      metaHtml = ' · <span class="dp-arrived">Arrived</span>';
+    } else if (meHasFix) {
+      const d = activeRoute && activeRoute.targetKey === destTargetKey() && Number.isFinite(activeRoute.distanceM) ? activeRoute.distanceM : destDistM();
+      metaHtml = ` · <span class="dp-meta">${ICON_WALK}<span class="n">${fm(d)}</span></span>`;
     }
+    const html = `<span>${escapeHtml(label)}${ratio}</span>${metaHtml}`;
+    if ($("destPillText")._html !== html) {
+      $("destPillText")._html = html;
+      $("destPillText").innerHTML = html;
+    }
+    dpill.classList.toggle("is-arrived", arrived);
   }
   function frameGuide(p) {
     if (!map || !p?.live) return;
@@ -600,6 +693,474 @@
     } else {
       map.easeTo({ center: ll(q.x, q.y), zoom: Math.max(map.getZoom(), 15.5), duration: calm ? 0 : 500 });
     }
+  }
+
+  // ----- meetup destination (E2EE via room key) -----
+  function sanitizeDestLabel(raw) {
+    const s = String(raw ?? "").replace(/\s+/g, " ").trim().slice(0, DEST_LABEL_MAX);
+    return s || "Meetup point";
+  }
+  function destMemberKey(p) {
+    return p?.uid || `id:${p?.id || "peer"}`;
+  }
+  function destStats() {
+    const selfKey = selfDestKey();
+    const selfName = myName || authUser?.displayName || "You";
+    const selfStatus = (!sharing || prec === 2) ? "view" : prec === 1 ? "fuzzy" : meHasFix ? "active" : "searching";
+    const members = [];
+    const selfEligible = selfStatus === "active";
+    const selfArrived = selfEligible && arrivedByUid.get(selfKey) === true;
+    const selfDist = roomDest ? destDistM() : Infinity;
+    members.push({
+      key: selfKey, isSelf: true, peerId: null, displayName: "You", name: selfName,
+      avatar: myAvatar, color: myColor(), status: selfStatus,
+      eligible: selfEligible, arrived: selfArrived, dist: selfDist
+    });
+    const seen = new Set([selfKey]);
+    for (const p of peers.values()) {
+      const key = destMemberKey(p);
+      if (seen.has(key)) continue;
+      if (p.uid && authUser?.uid && p.uid === authUser.uid) continue;
+      seen.add(key);
+      const hasLoc = p.live && !!p.ll;
+      const fuzzy = hasLoc && p.prec === 1;
+      const active = hasLoc && p.prec !== 1;
+      const status = fuzzy ? "fuzzy" : active ? "active" : "view";
+      let dist = Infinity;
+      if (roomDest && hasLoc) dist = roughDistM(p.ll, [roomDest.lng, roomDest.lat]);
+      members.push({
+        key, isSelf: false, peerId: p.id, displayName: p.dn || p.n || "Friend", name: p.n || "Friend",
+        avatar: p.avatar, color: p.color || colorFor(p.id), status,
+        eligible: active, arrived: active && arrivedByUid.get(key) === true, dist
+      });
+    }
+    const rank = m => m.arrived ? 0 : m.status === "active" ? 1 : m.status === "fuzzy" ? 2 : 3;
+    members.sort((a, b) => rank(a) - rank(b) || (a.isSelf ? -1 : 1) - (b.isSelf ? -1 : 1) || a.displayName.localeCompare(b.displayName));
+    let total = 0, arrived = 0, youArrived = false;
+    for (const m of members) {
+      if (!m.eligible) continue;
+      total++;
+      if (m.arrived) { arrived++; if (m.isSelf) youArrived = true; }
+    }
+    return { members, total, arrived, youArrived, allArrived: total > 0 && arrived === total };
+  }
+  function evaluateArrival(opts = {}) {
+    if (!roomDest || !destHydrated) return false;
+    const quiet = !!opts.quiet || arrivalNeedsBaseline;
+    arrivalNeedsBaseline = false;
+    const newly = [];
+    let anyChange = false;
+    const consider = (key, d, name, isSelf) => {
+      const prev = arrivedByUid.get(key) === true;
+      const next = prev ? !(d > ARRIVE_LEAVE_M) : d <= ARRIVE_ENTER_M;
+      if (next !== prev) {
+        anyChange = true;
+        arrivedByUid.set(key, next);
+        if (next) newly.push({ name, isSelf });
+      }
+    };
+    if (sharing && meHasFix && lastCoords && prec !== 1) {
+      consider(selfDestKey(), destDistM(), myName || authUser?.displayName || "You", true);
+    }
+    for (const p of peers.values()) {
+      if (!p.live || !p.ll || p.prec === 1) continue;
+      consider(destMemberKey(p), roughDistM(p.ll, [roomDest.lng, roomDest.lat]), p.dn || p.n || "Friend", false);
+    }
+    if (!quiet && newly.length) {
+      const stats = destStats();
+      if (stats.total >= 2 && stats.arrived === stats.total) {
+        showToast("Everyone arrived!");
+      } else {
+        for (const n of newly) showToast(n.isSelf ? "You arrived" : `${firstName(n.name)} arrived`);
+      }
+    }
+    if (anyChange || !quiet) {
+      if (!$("destCard").hidden) renderDestCard();
+      if (!$("list").hidden) scheduleRenderList();
+      if (!roomDest) syncGuidePill();
+      dirty = true;
+    }
+    maybeRequestRoute(false);
+    return anyChange;
+  }
+  function refreshDestUI() {
+    syncGuidePill();
+    if (!$("destCard").hidden) renderDestCard();
+    if (!$("list").hidden) scheduleRenderList();
+    dirty = true;
+  }
+  function resetArrivalState() {
+    arrivedByUid.clear();
+    arrivalNeedsBaseline = true;
+  }
+  function handleDestEnvelope(env, opts = {}) {
+    const ep = roomEpoch;
+    if (env == null) {
+      const seq = ++destApplySeq;
+      const wasHydrated = destHydrated;
+      destHydrated = true;
+      const had = roomDest;
+      if (!had) {
+        if (!wasHydrated) syncGuidePill();
+        return;
+      }
+      const wasMine = had.setByUid === myUid();
+      roomDest = null;
+      destEnvelopeSig = "";
+      resetArrivalState();
+      clearRoute();
+      closeDestCard();
+      refreshDestUI();
+      if (!opts.quiet && wasMine === false) showToast(`${firstName(had.setByName)} cleared meetup`);
+      return;
+    }
+    const valid = env && typeof env.iv === "string" && typeof env.ct === "string" &&
+      typeof env.by === "string" && typeof env.at === "number" && Number.isFinite(env.at);
+    if (!valid) return;
+    if (Date.now() - env.at > DEST_TTL_MS) {
+      // Expired destinations older than 12h are ignored on read.
+      if (roomDest) handleDestEnvelope(null, { quiet: true });
+      else { destHydrated = true; syncGuidePill(); }
+      return;
+    }
+    const sig = `${env.iv}.${env.ct}`;
+    if (roomDest && sig === destEnvelopeSig) return;
+    if (!roomCryptoKey) return;
+    const key = roomCryptoKey;
+    const seq = ++destApplySeq;
+    decryptDestBlob(env, key).then(payload => {
+      if (seq !== destApplySeq || ep !== roomEpoch) return;
+      if (!payload || typeof payload !== "object") return;
+      const lat = Number(payload.lat), lng = Number(payload.lng);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) return;
+      applyDecryptedDest({
+        lat, lng,
+        label: sanitizeDestLabel(payload.label),
+        setByUid: typeof payload.setByUid === "string" && payload.setByUid ? payload.setByUid : env.by,
+        setByName: String(payload.setByName || "Someone").trim().slice(0, 40) || "Someone",
+        setAt: Number.isFinite(payload.setAt) ? payload.setAt : env.at
+      }, env);
+    }).catch(() => {
+      if (seq !== destApplySeq || ep !== roomEpoch) return;
+      if (!destHydrated) { destHydrated = true; syncGuidePill(); }
+    });
+  }
+  function applyDecryptedDest(dest, env) {
+    const sig = `${env.iv}.${env.ct}`;
+    if (roomDest && sig === destEnvelopeSig) return;
+    const hydratedBefore = destHydrated;
+    destHydrated = true;
+    const prev = roomDest;
+    roomDest = dest;
+    destEnvelopeSig = sig;
+    const changed = !prev || prev.lat !== dest.lat || prev.lng !== dest.lng || prev.label !== dest.label ||
+      prev.setByUid !== dest.setByUid || prev.setAt !== dest.setAt;
+    if (changed) {
+      resetArrivalState();
+      clearRoute();
+      if (destPickerOpen) { /* keep the open picker pointed at its own crosshair */ }
+    }
+    evaluateArrival({ quiet: true });
+    if (changed && hydratedBefore && dest.setByUid !== myUid()) {
+      showToast(`${firstName(dest.setByName)} set meetup: ${dest.label}`);
+    }
+    refreshDestUI();
+  }
+  function resetDestLifecycle() {
+    destApplySeq++;
+    roomDest = null;
+    destEnvelopeSig = "";
+    destHydrated = false;
+    destPickedLL = null;
+    destSuggestedLabel = "";
+    destLabelTouched = false;
+    resetArrivalState();
+    if (destPickerOpen) closeDestPicker();
+    $("destCard").hidden = true;
+    $("destPill").hidden = true;
+    clearRoute();
+  }
+  function frameDestToView() {
+    if (!map || !roomDest) return;
+    const destLL = [roomDest.lng, roomDest.lat];
+    if (meHasFix && lastCoords) {
+      const b = new maplibregl.LngLatBounds()
+        .extend([lastCoords.longitude, lastCoords.latitude])
+        .extend(destLL);
+      map.fitBounds(b, { padding: { top: 100, bottom: 200, left: 60, right: 60 }, maxZoom: 17.5, duration: calm ? 0 : 500 });
+    } else {
+      map.easeTo({ center: destLL, zoom: Math.max(map.getZoom(), 15.5), duration: calm ? 0 : 500 });
+    }
+  }
+  function fitAllDest() {
+    if (!map || !roomDest) return;
+    const b = new maplibregl.LngLatBounds().extend([roomDest.lng, roomDest.lat]);
+    let extra = false;
+    if (meHasFix && lastCoords) { b.extend([lastCoords.longitude, lastCoords.latitude]); extra = true; }
+    for (const p of peers.values()) {
+      if (p.live && p.ll) { b.extend(p.ll); extra = true; }
+    }
+    if (!extra) {
+      map.easeTo({ center: [roomDest.lng, roomDest.lat], zoom: Math.max(map.getZoom(), 15.5), duration: calm ? 0 : 500 });
+      return;
+    }
+    map.fitBounds(b, { padding: { top: 100, bottom: 240, left: 60, right: 60 }, maxZoom: 17, duration: calm ? 0 : 500 });
+  }
+  function renderDestCard() {
+    if (!roomDest) return;
+    const stats = destStats();
+    $("destCardLabel").textContent = roomDest.label;
+    let sub = "";
+    if (!meHasFix) {
+      sub = `Set by ${firstName(roomDest.setByName)}`;
+    } else {
+      const head = stats.youArrived ? "You arrived" : `${fm(destDistM())} away`;
+      sub = stats.total > 0 ? `${head} · ${stats.arrived} of ${stats.total} arrived` : head;
+    }
+    if ($("destCardSub").textContent !== sub) $("destCardSub").textContent = sub;
+    const chips = stats.members.map(m => {
+      const initial = escapeHtml(((m.name || "?").trim()[0] || "?").toUpperCase());
+      const safeAvatar = isSafeAvatarUrl(m.avatar) ? m.avatar : "";
+      const img = safeAvatar ? `<img src="${escapeHtml(safeAvatar)}" alt="" referrerpolicy="no-referrer" onerror="this.remove()">` : "";
+      let meta = "";
+      if (m.arrived) meta = `<span class="dest-member-meta">Arrived</span>`;
+      else if (m.status === "active") meta = `<span class="dest-member-meta">${ICON_NAV}<span class="n">${Number.isFinite(m.dist) ? fm(m.dist) : "—"}</span></span>`;
+      else if (m.status === "fuzzy") meta = `<span class="dest-member-meta">Fuzzy</span>`;
+      else if (m.status === "searching") meta = `<span class="dest-member-meta">Locating…</span>`;
+      else meta = `<span class="dest-member-meta">View only</span>`;
+      const cls = `dest-member${m.arrived ? " is-arrived" : ""}${m.isSelf ? " is-self" : ""}${m.eligible ? "" : " is-muted"}`;
+      const inner = `<span class="dest-member-avatar" style="background:${escapeHtml(m.color || colorFor(m.key))}"><span class="avatar-fill">${initial}${img}</span>${m.arrived ? '<span class="dest-chip-check" aria-hidden="true">✓</span>' : ""}</span>
+        <span>${escapeHtml(m.displayName)}</span>${meta}`;
+      const statusAria = m.arrived ? "arrived" : m.status === "active" ? `${fm(m.dist)} away` : m.status === "fuzzy" ? "Fuzzy" : m.status === "searching" ? "Locating" : "View only";
+      return m.isSelf
+        ? `<div class="${cls}" role="listitem" aria-label="You, ${statusAria}">${inner}</div>`
+        : `<button type="button" class="${cls}" role="listitem" data-peer-id="${escapeHtml(m.peerId)}" aria-label="${escapeHtml(m.displayName)}, ${statusAria}">${inner}</button>`;
+    }).join("");
+    const wrap = $("destMembers");
+    if (wrap._html !== chips) { wrap._html = chips; wrap.innerHTML = chips; }
+    const mapsHref = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(`${roomDest.lat},${roomDest.lng}`)}`;
+    if ($("destOpenMaps").href !== mapsHref) $("destOpenMaps").href = mapsHref;
+  }
+  function closeDestCard() {
+    if ($("destCard").hidden) return;
+    $("destCard").hidden = true;
+    syncDock();
+    syncGuidePill();
+    dirty = true;
+  }
+  function openDestCard(opts = {}) {
+    if (!entered || !roomDest) return;
+    closeSheet();
+    closeNotePopover();
+    closeCard();
+    if (destPickerOpen) closeDestPicker();
+    $("destCard").hidden = false;
+    renderDestCard();
+    syncDock();
+    syncGuidePill();
+    if (opts.frame !== false) frameDestToView();
+    dirty = true;
+  }
+  async function clearDestinationFlow() {
+    if (!roomDest) return;
+    if (!window.DriftRelay?.clearDestination) { showToast("Meetup points need room sync.", true); return; }
+    let ok = false;
+    try { ok = await window.DriftRelay.clearDestination(); } catch (_) { ok = false; }
+    if (!ok) { showToast("Could not clear meetup point.", true); return; }
+    handleDestEnvelope(null);
+    showToast("Meetup point cleared");
+    navigator.vibrate?.(8);
+  }
+
+  // ----- destination picker + crosshair -----
+  function destPickerHeight() {
+    const el = $("destPicker");
+    return el && !el.hidden ? el.offsetHeight : 0;
+  }
+  function destCrosshairPoint() {
+    const ph = destPickerHeight();
+    return [W / 2, Math.max(90, (H - ph) / 2)];
+  }
+  function positionDestCrosshair() {
+    const ch = $("destCrosshair");
+    if (!destPickerOpen) { ch.hidden = true; return; }
+    const pt = destCrosshairPoint();
+    ch.style.left = `${pt[0]}px`;
+    ch.style.top = `${pt[1]}px`;
+    ch.hidden = false;
+  }
+  function destPickerPadding() {
+    const ph = destPickerHeight();
+    return { top: 0, bottom: ph, left: 0, right: 0 };
+  }
+  function queryDestSuggestion() {
+    if (!map || typeof map.queryRenderedFeatures !== "function") return "";
+    try {
+      const [cx, cy] = destCrosshairPoint();
+      const box = [[cx - 26, cy - 26], [cx + 26, cy + 26]];
+      const layers = ["poi", "street", "place", "park-label", "water-label", "waterway-label"]
+        .filter(id => { try { return !!map.getLayer(id); } catch (_) { return false; } });
+      const feats = map.queryRenderedFeatures(box, layers.length ? { layers } : undefined) || [];
+      for (const f of feats) {
+        const nm = f?.properties?.name;
+        if (typeof nm === "string" && nm.trim()) return nm.trim().slice(0, DEST_LABEL_MAX);
+      }
+    } catch (_) { }
+    return "";
+  }
+  function updateDestPickerPoint(allowSuggest = true) {
+    if (!destPickerOpen || !map) return;
+    try {
+      const pt = destCrosshairPoint();
+      const llObj = map.unproject(pt);
+      destPickedLL = [llObj.lng, llObj.lat];
+    } catch (_) { }
+    if (!allowSuggest || destLabelTouched) return;
+    const input = $("destLabelInput");
+    const sug = queryDestSuggestion();
+    destSuggestedLabel = sug;
+    if (sug) {
+      input.value = sug;
+      input.classList.add("is-suggestion");
+    } else if (input.classList.contains("is-suggestion")) {
+      input.value = "";
+      input.classList.remove("is-suggestion");
+    }
+  }
+  function openDestPicker(opts = {}) {
+    if (!entered || destPickerOpen || !map) return;
+    cancelLongPress();
+    closeSheet();
+    closeNotePopover();
+    closeCard();
+    if (!$("destCard").hidden) $("destCard").hidden = true;
+    destPickerOpen = true;
+    destLabelTouched = false;
+    destSuggestedLabel = "";
+    const input = $("destLabelInput");
+    input.value = "";
+    input.placeholder = "Name this spot (optional)";
+    input.classList.remove("is-suggestion");
+    $("destSetBtn").disabled = false;
+    $("destPicker").hidden = false;
+    positionDestCrosshair();
+    // Pre-center the map so the pressed/selected coordinate sits under the crosshair.
+    let centerLL = opts.ll || null;
+    if (!centerLL) {
+      if (roomDest) centerLL = [roomDest.lng, roomDest.lat];
+      else if (meHasFix && lastCoords) centerLL = [lastCoords.longitude, lastCoords.latitude];
+      else { const c = map.getCenter(); centerLL = [c.lng, c.lat]; }
+    }
+    try {
+      const cam = { padding: destPickerPadding() };
+      if (centerLL) cam.center = centerLL;
+      map.jumpTo(cam);
+    } catch (_) { }
+    if (opts.prefillLabel && roomDest) {
+      input.value = roomDest.label;
+      input.classList.remove("is-suggestion");
+      destLabelTouched = true;
+    }
+    positionDestCrosshair();
+    updateDestPickerPoint(true);
+    requestAnimationFrame(() => { if (destPickerOpen) updateDestPickerPoint(true); });
+    syncDock();
+    syncGuidePill();
+    dirty = true;
+  }
+  function closeDestPicker(opts = {}) {
+    if (!destPickerOpen) return;
+    destPickerOpen = false;
+    $("destPicker").hidden = true;
+    $("destCrosshair").hidden = true;
+    $("destCrosshair").classList.remove("is-moving");
+    $("destLabelInput").blur();
+    if (!opts.skipSurface) {
+      try { map?.easeTo({ padding: { top: 0, bottom: 0, left: 0, right: 0 }, duration: 0 }); } catch (_) { }
+      syncDock();
+      syncGuidePill();
+      dirty = true;
+    }
+  }
+  async function confirmDestPicker() {
+    if (!destPickerOpen) return;
+    updateDestPickerPoint(true);
+    if (!destPickedLL || !Number.isFinite(destPickedLL[0]) || !Number.isFinite(destPickedLL[1])) {
+      showToast("Couldn't determine that map point.", true);
+      return;
+    }
+    if (!roomCryptoKey || !authUser?.uid || !usingRtdb || !window.DriftRelay?.setDestination) {
+      showToast("Meetup points need room sync.", true);
+      return;
+    }
+    const input = $("destLabelInput");
+    const typed = input.value.trim();
+    const fromSuggestion = input.classList.contains("is-suggestion");
+    const label = sanitizeDestLabel(fromSuggestion ? (typed || destSuggestedLabel) : typed);
+    const btn = $("destSetBtn");
+    if (btn.disabled) return;
+    btn.disabled = true;
+    const payload = {
+      lat: destPickedLL[1],
+      lng: destPickedLL[0],
+      label,
+      setByUid: authUser.uid,
+      setByName: myName || authUser.displayName || "Someone",
+      setAt: Date.now()
+    };
+    try {
+      const env = await encryptDestBlob(payload, authUser.uid, roomCryptoKey);
+      const ok = await window.DriftRelay.setDestination(env);
+      if (!ok) {
+        btn.disabled = false;
+        showToast("Could not set meetup point.", true);
+        return;
+      }
+      const ep = roomEpoch;
+      if (ep === roomEpoch) {
+        applyDecryptedDest(payload, { iv: env.iv, ct: env.ct, by: authUser.uid, at: payload.setAt });
+      }
+      closeDestPicker();
+      frameDestToView();
+      maybeRequestRoute(true);
+      navigator.vibrate?.(8);
+    } catch (_) {
+      btn.disabled = false;
+      showToast("Could not set meetup point.", true);
+    }
+  }
+
+  // ----- map long-press to set meetup point -----
+  function pointBlocksLongPress(pt) {
+    if (!pt || !Number.isFinite(pt[0]) || !Number.isFinite(pt[1])) return true;
+    if (hits.some(h => Math.hypot(h[0] - pt[0], h[1] - pt[1]) < 34)) return true;
+    if (destHit && Math.hypot(destHit[0] - pt[0], destHit[1] - pt[1]) < 36) return true;
+    if (entered && meScreenPos && Math.hypot(meScreenPos[0] - pt[0], meScreenPos[1] - pt[1]) < 28) return true;
+    return false;
+  }
+  function cancelLongPress() {
+    if (longPressTimer) clearTimeout(longPressTimer);
+    longPressTimer = null;
+    longPressStart = null;
+  }
+  function startLongPress(pt, lngLat) {
+    if (!entered || destPickerOpen || !map || !lngLat) return;
+    if (pointBlocksLongPress(pt)) return;
+    cancelLongPress();
+    const start = { x: pt[0], y: pt[1], lng: lngLat.lng, lat: lngLat.lat };
+    longPressStart = start;
+    longPressTimer = setTimeout(() => {
+      const st = longPressStart;
+      cancelLongPress();
+      if (!st || destPickerOpen) return;
+      suppressMapClickUntil = Date.now() + 900;
+      openDestPicker({ ll: [st.lng, st.lat] });
+      navigator.vibrate?.(12);
+    }, 550);
+  }
+  function moveLongPress(pt) {
+    if (!longPressStart || !pt) return;
+    if (Math.hypot(pt[0] - longPressStart.x, pt[1] - longPressStart.y) > 8) cancelLongPress();
   }
 
   // ----- relay (Firebase RTDB when configured, else WebSocket fallback) -----
@@ -650,6 +1211,10 @@
         onPing: () => {
           if (ep !== roomEpoch) return;
           handleIncomingRefreshPing();
+        },
+        onDest: env => {
+          if (ep !== roomEpoch) return;
+          handleDestEnvelope(env);
         },
         onError: msg => showToast(msg || "Room sync error", true)
       }).catch(err => showToast(err?.message || "Could not connect to room.", true));
@@ -796,9 +1361,10 @@
     }
     if (guidedId && !peers.get(guidedId)?.live) {
       guidedId = null;
-      clearGuideRoute();
     }
     syncGuideButton();
+    if (roomDest) evaluateArrival();
+    else maybeRequestRoute(false);
     syncGuidePill();
     updateWho();
     updateSheetInfo();
@@ -967,7 +1533,8 @@
       history.length = 0; p._tk = null; p.vel = null; p.hasVel = false;
       if (!$("list").hidden) scheduleRenderList();
       updateWho();
-      if (p.id === guidedId) clearGuideRoute();
+      if (roomDest) evaluateArrival();
+      if (p.id === guidedId) maybeRequestRoute(false);
       return;
     }
     if (wasPrec === 1) { history.length = 0; p._tk = null; } // fresh exact trail
@@ -975,7 +1542,8 @@
     if (acc !== null && acc > TRAIL_MAX_ACC) {
       if (!$("list").hidden) scheduleRenderList();
       updateWho();
-      if (p.id === guidedId) maybeRequestGuideRoute(false);
+      if (roomDest) evaluateArrival();
+      if (p.id === guidedId) maybeRequestRoute(false);
       return;
     }
     const xy = xyFromLL([lng, lat]);
@@ -1017,7 +1585,8 @@
     }
     if (!$("list").hidden) scheduleRenderList();
     updateWho();
-    if (p.id === guidedId) maybeRequestGuideRoute(false);
+    if (roomDest) evaluateArrival();
+    if (p.id === guidedId) maybeRequestRoute(false);
   }
   function personPos(p) {
     const base = xyFromLL(p.ll);
@@ -1036,7 +1605,14 @@
   let rzTimer = null;
   addEventListener("resize", () => {
     clearTimeout(rzTimer);
-    rzTimer = setTimeout(() => { if (innerWidth !== W || innerHeight !== H) { size(); dirty = true; } }, 150);
+    rzTimer = setTimeout(() => {
+      if (innerWidth !== W || innerHeight !== H) { size(); dirty = true; }
+      if (destPickerOpen) {
+        try { map?.jumpTo({ padding: destPickerPadding() }); } catch (_) { }
+        positionDestCrosshair();
+        updateDestPickerPoint(true);
+      }
+    }, 150);
   });
   const kx = () => 111320 * Math.cos(A[1] * Math.PI / 180);
   const ll = (x, y) => [A[0] + x / kx(), A[1] - y / 110540];
@@ -1092,6 +1668,7 @@
   }
   function connectorLine(a, b, isGuide = false) {
     const p1 = pr(a.x, a.y), p2 = pr(b.x, b.y);
+    if (!isSafeScreenPt(p1) || !isSafeScreenPt(p2)) return;
     X.save();
     X.beginPath();
     X.moveTo(p1[0], p1[1]);
@@ -1113,7 +1690,7 @@
     return !!pt && Number.isFinite(pt[0]) && Number.isFinite(pt[1]) &&
       pt[0] >= -W * 3 && pt[0] <= W * 4 && pt[1] >= -H * 3 && pt[1] <= H * 4;
   }
-  function drawGuideRoute(route, fromXY, toXY) {
+  function drawRoadRoute(route, fromXY, toXY, toLL) {
     const dk = isDark();
     const pts = route.coords.map(c => {
       const xy = xyFromLL(c);
@@ -1135,8 +1712,7 @@
         X.lineWidth = 2; X.setLineDash([2, 4]); X.stroke();
       }
     }
-    const gp = getGuidedPeer();
-    if (gp?.ll && route.snappedTo && roughDistM(gp.ll, route.snappedTo) > 10) {
+    if (toLL && route.snappedTo && roughDistM(toLL, route.snappedTo) > 10) {
       const s1xy = xyFromLL(route.snappedTo);
       const s1 = pr(s1xy.x, s1xy.y);
       const p1 = pr(toXY.x, toXY.y);
@@ -1164,6 +1740,29 @@
     X.lineWidth = 3.5;
     X.stroke();
     X.restore();
+  }
+  function destLabelPill(x, y, text, allArrived) {
+    const dk = isDark();
+    X.font = '600 12.5px "Space Grotesk",sans-serif';
+    const dotW = allArrived ? 12 : 0;
+    const w = X.measureText(text).width + 22 + dotW;
+    const h = 26;
+    X.fillStyle = dk ? "rgba(0,0,0,.28)" : "rgba(17,24,39,.14)";
+    X.beginPath(); X.roundRect(x - w / 2, y - h / 2 + 2, w, h, h / 2); X.fill();
+    X.fillStyle = dk ? "rgba(20,24,31,.94)" : "rgba(255,255,255,.95)";
+    X.beginPath(); X.roundRect(x - w / 2, y - h / 2, w, h, h / 2); X.fill();
+    X.strokeStyle = allArrived ? "rgba(22,163,74,.38)" : (dk ? "rgba(255,255,255,.12)" : "rgba(17,24,39,.12)");
+    X.lineWidth = 1; X.stroke();
+    if (allArrived) {
+      const dx = x - w / 2 + 11, dy = y + 0.5;
+      X.beginPath(); X.arc(dx, dy, 4, 0, Math.PI * 2); X.fillStyle = "#16a34a"; X.fill();
+      X.strokeStyle = "#ffffff"; X.lineWidth = 1.4; X.lineCap = "round"; X.lineJoin = "round";
+      X.beginPath(); X.moveTo(dx - 1.7, dy); X.lineTo(dx - 0.3, dy + 1.4); X.lineTo(dx + 1.8, dy - 1.3); X.stroke();
+    }
+    X.font = '600 12.5px "Space Grotesk",sans-serif';
+    X.fillStyle = allArrived ? (dk ? "#4ade80" : "#15803d") : (dk ? "#f3f4f6" : "#111827");
+    X.textAlign = "center"; X.textBaseline = "middle";
+    X.fillText(text, x + dotW / 2, y + 0.5);
   }
 
   function speechBubble(cx, bottomY, text, animStart = 0) {
@@ -1247,7 +1846,7 @@
     else if (ms - lastDraw < 33 && !mapMoving) return; // 30 fps overlay is visually identical, half the CPU
     dirty = false; lastDraw = ms;
     const T = ms / 1000;
-    X.clearRect(0, 0, W, H); hits = [];
+    X.clearRect(0, 0, W, H); hits = []; destHit = null;
     const guidedPeer = getGuidedPeer();
     k = 512 * 2 ** map.getZoom() / (40075017 * Math.cos(A[1] * Math.PI / 180)) * Math.sin(map.getPitch() * Math.PI / 180);
 
@@ -1287,17 +1886,73 @@
       return { m, drawPrec };
     })() : null;
 
-    if (meHasFix) {
-      if (guidedPeer) {
-        const gPos = personPos(guidedPeer);
-        const gd = distTo(gPos);
-        if (guideRoute && guideRoute.targetId === guidedPeer.id && prec !== 1 && guidedPeer.prec !== 1 && gd >= ROUTE_MIN_DIST_M && gd <= ROUTE_MAX_DIST_M) {
-          drawGuideRoute(guideRoute, me, gPos);
-        } else {
-          connectorLine(me, gPos, true);
-        }
+    // Arrival zone ring around the meetup destination (zoomed in only)
+    const destXY = roomDest ? xyFromLL([roomDest.lng, roomDest.lat]) : null;
+    if (destXY && map.getZoom() >= 15) {
+      const dg0 = pr(destXY.x, destXY.y);
+      if (isSafeScreenPt(dg0)) {
+        const rp = ringPath(destXY.x, destXY.y, ARRIVE_ENTER_M);
+        X.save();
+        X.fillStyle = "rgba(22, 163, 74, 0.08)";
+        X.fill(rp);
+        X.strokeStyle = "rgba(22, 163, 74, 0.25)";
+        X.lineWidth = 1;
+        X.setLineDash([4, 4]);
+        X.stroke(rp);
+        X.restore();
       }
-      if (sel?.live && sel !== guidedPeer) connectorLine(me, personPos(sel), false);
+    }
+
+    // Single shared route line: Guide target takes precedence over room destination.
+    if (meHasFix) {
+      const rt = getRouteTarget();
+      if (rt) {
+        if (activeRoute && activeRoute.targetKey === rt.key && rt.roadEligible) {
+          drawRoadRoute(activeRoute, me, rt.toXY, rt.toLL);
+        } else {
+          connectorLine(me, rt.toXY, true);
+        }
+      } else if (sel?.live) {
+        connectorLine(me, personPos(sel), false);
+      }
+    }
+
+    // Meetup destination waypoint pin + compact label pill
+    if (destXY && roomDest) {
+      const dg = pr(destXY.x, destXY.y);
+      if (isSafeScreenPt(dg)) {
+        const dk = isDark();
+        const top = [dg[0], dg[1] - 40];
+        const stats = destStats();
+        const allArrived = stats.total > 0 && stats.arrived === stats.total;
+        const stemColor = dk ? "rgba(243,244,246,.55)" : "rgba(17,24,39,.46)";
+        X.fillStyle = "rgba(4,8,20,.22)";
+        X.beginPath(); X.ellipse(dg[0], dg[1] + 4, 14, 4.5, 0, 0, 6.2832); X.fill();
+        circle(...dg, 4.5, stemColor);
+        X.fillStyle = stemColor; X.fillRect(dg[0] - 1, top[1], 2, dg[1] - top[1]);
+        const pinFill = dk ? "#f3f4f6" : "#111827";
+        const pinStroke = dk ? "rgba(17,24,39,.85)" : "rgba(255,255,255,.92)";
+        circle(top[0], top[1], 17, pinFill, pinStroke);
+        X.save();
+        X.strokeStyle = dk ? "#111827" : "#ffffff";
+        X.lineWidth = 2.1; X.lineCap = "round"; X.lineJoin = "round";
+        const sc = 0.64, ox = top[0] - 12 * sc, oy = top[1] - 12.5 * sc;
+        X.beginPath();
+        X.moveTo(ox + 5 * sc, oy + 21 * sc);
+        X.lineTo(ox + 5 * sc, oy + 4 * sc);
+        X.moveTo(ox + 5 * sc, oy + 4 * sc);
+        X.lineTo(ox + 16 * sc, oy + 4 * sc);
+        X.lineTo(ox + 14 * sc, oy + 8 * sc);
+        X.lineTo(ox + 16 * sc, oy + 12 * sc);
+        X.lineTo(ox + 5 * sc, oy + 12 * sc);
+        X.stroke();
+        X.restore();
+        destHit = [top[0], top[1]];
+        const rawLabel = roomDest.label;
+        const label = rawLabel.length > 26 ? rawLabel.slice(0, 25) + "…" : rawLabel;
+        const pillText = stats.total > 0 ? `${label} · ${stats.arrived}/${stats.total}` : label;
+        destLabelPill(dg[0], dg[1] + 22, pillText, allArrived);
+      }
     }
 
     // Draw unselected friend pins first, then selected/guided pin, then You on top
@@ -1513,18 +2168,66 @@
       if (vis !== bldVis) { bldVis = vis; if (map.getLayer("bld")) map.setLayoutProperty("bld", "visibility", vis ? "visible" : "none"); }
     });
     map.on("move", () => { viewVer++; dirty = true; });
-    map.on("movestart", () => { mapMoving = true; });
-    map.on("moveend", () => { mapMoving = false; syncNorth(); dirty = true; });
-    for (const e of ["mousedown", "touchstart"]) map.on(e, () => { });
+    map.on("movestart", () => {
+      mapMoving = true;
+      if (destPickerOpen) $("destCrosshair").classList.add("is-moving");
+    });
+    map.on("moveend", () => {
+      mapMoving = false; syncNorth(); dirty = true;
+      if (destPickerOpen) {
+        $("destCrosshair").classList.remove("is-moving");
+        positionDestCrosshair();
+        updateDestPickerPoint(true);
+      }
+    });
+    map.on("idle", () => { if (destPickerOpen && !destLabelTouched) updateDestPickerPoint(true); });
     map.on("click", e => {
+      if (Date.now() < suppressMapClickUntil) return;
+      if (destPickerOpen) return;
+      if (roomDest && destHit && Math.hypot(destHit[0] - e.point.x, destHit[1] - e.point.y) < 36) {
+        openDestCard({ frame: false });
+        navigator.vibrate?.(8);
+        return;
+      }
       const hit = hits.find(h => Math.hypot(h[0] - e.point.x, h[1] - e.point.y) < 34);
       if (hit) { pick(hit[2]); navigator.vibrate?.(8); }
       else if (entered && meScreenPos && Math.hypot(meScreenPos[0] - e.point.x, meScreenPos[1] - e.point.y) < 28) {
         openNotePopover(); navigator.vibrate?.(8);
       } else if (!$("noteComposer").hidden) {
         closeNotePopover();
+      } else if (!$("destCard").hidden) {
+        closeDestCard();
       } else if (sel) { sel = null; $("card").hidden = true; elDirs.hidden = true; syncDock(); syncGuidePill(); dirty = true; }
     });
+    // Long-press empty map for 550ms to drop a meetup pin under the crosshair.
+    const lpPoint = (e, i = 0) => {
+      const p = e.points && e.points[i];
+      if (p) return [p.x ?? p[0], p.y ?? p[1]];
+      return e.point ? [e.point.x, e.point.y] : null;
+    };
+    map.on("mousedown", e => {
+      if (e.originalEvent && e.originalEvent.button !== 0) return;
+      if (e.originalEvent?.target?.closest?.("button, a, input")) return;
+      startLongPress([e.point.x, e.point.y], e.lngLat);
+    });
+    map.on("mousemove", e => { moveLongPress([e.point.x, e.point.y]); });
+    map.on("mouseup", cancelLongPress);
+    map.on("touchstart", e => {
+      if (e.points && e.points.length > 1) { cancelLongPress(); return; }
+      const pt = lpPoint(e);
+      const lngLat = (e.lngLats && e.lngLats[0]) || e.lngLat;
+      if (pt && lngLat) startLongPress(pt, lngLat);
+    });
+    map.on("touchmove", e => {
+      if (e.points && e.points.length > 1) { cancelLongPress(); return; }
+      moveLongPress(lpPoint(e));
+    });
+    map.on("touchend", cancelLongPress);
+    map.on("touchcancel", cancelLongPress);
+    map.on("dragstart", cancelLongPress);
+    map.on("contextmenu", e => { if (longPressStart || destPickerOpen) e.preventDefault?.(); });
+    window.addEventListener("blur", cancelLongPress);
+    window.addEventListener("mouseup", cancelLongPress);
   } else {
     $("why").textContent = "The map failed to load — check your connection and refresh.";
     showToast("Map failed to load. Check your connection and refresh.", true);
@@ -1555,7 +2258,8 @@
     meHasFix = true;
     dirty = true;
     updateSheetInfo();
-    if (guidedId) maybeRequestGuideRoute(false);
+    if (roomDest) evaluateArrival();
+    maybeRequestRoute(false);
     if (firstFix && entered) flyToMe();
   }
   function sendLoc(coords, force = false) {
@@ -1799,10 +2503,13 @@
   function syncDock() {
     const noteOpen = !$("noteComposer").hidden;
     const cardOpen = !noteOpen && !$("card").hidden;
+    const destOpen = !$("destCard").hidden;
+    const pickerOpen = !$("destPicker").hidden;
     $("dockLiveRow").hidden = noteOpen || cardOpen || !sharing;
     $("shareOffBtn").hidden = noteOpen || cardOpen || sharing;
     $("dock").classList.toggle("has-card", cardOpen);
     $("dock").classList.toggle("note-open", noteOpen);
+    $("dock").hidden = !entered || destOpen || pickerOpen;
   }
   function fmtLeftShort(sec) {
     if (sec < 60) return "<1m left";
@@ -1847,6 +2554,7 @@
     }
     sharing = true;
     clock(); ensureWatch(); sendNow(); lockWake(); updateSheetInfo(); updateWho();
+    if (roomDest) evaluateArrival();
     showToast(shareDeadline === Infinity ? "Sharing your location (no limit)" : "Sharing your location");
   }
   function stopSharing(showMsg = true) {
@@ -1858,6 +2566,7 @@
     syncSeg(); clock(); releaseWake();
     sendWS({ type: "hide" });
     updateSheetInfo(); updateWho();
+    if (roomDest) evaluateArrival();
     if (showMsg && was) showToast("Location sharing stopped.");
     return inviteCleanup;
   }
@@ -1928,6 +2637,7 @@
     catch (_) { $("why").textContent = "Couldn't set up encryption on this device — your location was not shared."; return false; }
     pendingInvite = null;
     roomSecretB64 = secret; roomSecretCode = roomCode; roomCryptoKey = key; roomEpoch++;
+    resetDestLifecycle();
     localStorage.setItem("drift:name", myName);
     sessionStorage.setItem("drift:room", roomCode);
     sessionStorage.setItem("drift:roomkey", secret);
@@ -2042,6 +2752,8 @@
     navigator.vibrate?.(8);
   }
   function openNotePopover() {
+    if (destPickerOpen) return;
+    if (!$("destCard").hidden) { $("destCard").hidden = true; syncDock(); }
     closeSheet();
     $("card").hidden = true;
     elDirs.hidden = true;
@@ -2102,6 +2814,7 @@
     $("onboardPrecHint").textContent = defP === 1 ? "Approximate ~300 m zone" : "Exact pin on the map";
     if (!entered) $("ask").hidden = true;
     sheet.hidden = false;
+    syncGuidePill();
     dirty = true;
   }
 
@@ -2292,11 +3005,12 @@
           : `<button type="button" class="row-pill" data-act="request-loc" data-uid="${escapeHtml(p.uid)}" data-name="${escapeHtml(dn)}">Request</button>`;
       }
       const subHtml = p.live ? "" : `<span class="person-sub">${p.gone ? "Offline" : "View only"}</span>`;
+      const arrivedHere = !!roomDest && p.live && !!p.ll && p.prec !== 1 && arrivedByUid.get(destMemberKey(p)) === true;
       const rightMeta = p.live && d !== null ? `<span class="n">${fm(d)}</span>` : "";
       return `<div class="person-row${p.live ? "" : " is-offline"}">
         <button type="button" class="person" data-id="${escapeHtml(p.id)}">
-          <span class="person-main">${avatarHtml(p.avatar, dn, p.color, 34)}
-            <span class="person-copy"><b>${escapeHtml(dn)}</b>${subHtml}</span>
+          <span class="person-main">${avatarHtml(p.avatar, p.dn || p.n, p.color, 34)}
+            <span class="person-copy"><span class="person-name-line"><b>${escapeHtml(dn)}</b>${arrivedHere ? '<span class="arrived-badge">Arrived</span>' : ""}</span>${subHtml}</span>
           </span>
           ${rightMeta}
         </button>
@@ -2305,6 +3019,17 @@
       </div>`;
     }).join("") : '<div class="social-empty">Only you here.</div>';
 
+    const destStatsNow = roomDest ? destStats() : null;
+    const ratioTxt = destStatsNow && destStatsNow.total > 0 ? `· ${destStatsNow.arrived}/${destStatsNow.total} arrived` : "";
+    const destSvg = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 21V4"/><path d="M5 4h11l-2 4 2 4H5"/></svg>`;
+    const meetupTop = roomDest ? `<div class="meetup-row">
+        <button type="button" class="meetup-summary" data-act="dest-open-card" aria-label="Meetup point ${escapeHtml(roomDest.label)}">
+          <span class="meetup-summary-main">${destSvg}<span class="meetup-summary-label">${escapeHtml(roomDest.label)}</span>${ratioTxt ? `<span class="meetup-summary-meta">${ratioTxt}</span>` : ""}</span>
+          <span class="meetup-summary-chev" aria-hidden="true"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg></span>
+        </button>
+        <button type="button" class="meetup-change-btn" data-act="dest-change">Change</button>
+      </div>` : "";
+    const meetupSetBtn = !roomDest ? `<button type="button" class="room-meetup-btn" data-act="dest-set">${ICON_FLAG}<span>Set meetup point</span></button>` : "";
     const roomFooter = `<div class="room-actions">
         <button type="button" class="room-invite-btn" data-act="room-invite">${ICON_SHARE}Invite</button>
         <button type="button" class="room-copy-btn" data-act="room-copy" aria-label="Copy invite link">${ICON_COPY}</button>
@@ -2312,7 +3037,7 @@
       <div class="sheet-divider"></div>
       <button type="button" class="text-danger" data-act="leave-room">Leave room</button>`;
 
-    body.innerHTML = segHtml + listHtml + roomFooter;
+    body.innerHTML = segHtml + meetupTop + listHtml + meetupSetBtn + roomFooter;
   }
   async function handleSocialAction(e) {
     const tabBtn = e.target.closest("[data-tab]");
@@ -2348,6 +3073,21 @@
     }
     if (act === "leave-room") {
       leaveRoom();
+      return true;
+    }
+    if (act === "dest-set") {
+      closeSheet();
+      openDestPicker();
+      return true;
+    }
+    if (act === "dest-change") {
+      closeSheet();
+      openDestPicker({ prefillLabel: true });
+      return true;
+    }
+    if (act === "dest-open-card") {
+      closeSheet();
+      openDestCard({ frame: true });
       return true;
     }
     if (act === "add-friend") {
@@ -2503,8 +3243,10 @@
   });
   $("list").addEventListener("submit", handleAddCodeSubmit);
   function pick(p, opts = {}) {
+    if (!$("noteComposer").hidden) closeNotePopover();
     if (sel?.id !== p.id) stopRefreshSpin(false);
     sel = p;
+    if (!$("destCard").hidden) $("destCard").hidden = true;
     if (opts.frame === "guide") frameGuide(p);
     else {
       const q = personPos(p);
@@ -2529,6 +3271,8 @@
   function openList(tab) {
     if (tab) listTab = tab;
     else if (!entered) listTab = "friends";
+    if (destPickerOpen) closeDestPicker();
+    if (!$("destCard").hidden) $("destCard").hidden = true;
     $("sheet").hidden = true;
     $("profileSheet").hidden = true;
     $("avatarMenu").hidden = true;
@@ -2536,6 +3280,8 @@
     $("scrim").hidden = false;
     $("list").hidden = false;
     $("who").setAttribute("aria-expanded", "true");
+    syncDock();
+    syncGuidePill();
   }
   $("who").onclick = () => openList("room");
   $("listShut").onclick = closeSheet;
@@ -2547,12 +3293,13 @@
     if (!sel?.live) return;
     if (guidedId === sel.id) {
       guidedId = null;
-      clearGuideRoute();
+      clearRoute();
+      maybeRequestRoute(false);
     } else {
       guidedId = sel.id;
-      clearGuideRoute();
+      clearRoute();
       frameGuide(sel);
-      maybeRequestGuideRoute(true);
+      maybeRequestRoute(true);
     }
     syncGuideButton();
     syncGuidePill();
@@ -2565,12 +3312,43 @@
   };
   $("guideClear").onclick = () => {
     guidedId = null;
-    clearGuideRoute();
+    clearRoute();
+    maybeRequestRoute(false);
     syncGuideButton();
     syncGuidePill();
     dirty = true;
     navigator.vibrate?.(8);
   };
+  $("destPillMain").onclick = () => {
+    openDestCard({ frame: true });
+    navigator.vibrate?.(8);
+  };
+  $("destCardClose").onclick = closeDestCard;
+  $("destFitAll").onclick = () => { fitAllDest(); navigator.vibrate?.(8); };
+  $("destMovePin").onclick = () => {
+    if (!roomDest) return;
+    openDestPicker({ ll: [roomDest.lng, roomDest.lat], prefillLabel: true });
+    navigator.vibrate?.(8);
+  };
+  $("destClear").onclick = () => { clearDestinationFlow(); };
+  $("destMembers").addEventListener("click", e => {
+    const btn = e.target.closest("[data-peer-id]");
+    if (!btn) return;
+    const p = peers.get(btn.dataset.peerId);
+    if (!p) return;
+    if (p.live) pick(p);
+    else showToast(`${p.dn || p.n || "They"} is not sharing.`);
+  });
+  $("destPickerCancel").onclick = () => closeDestPicker();
+  $("destSetBtn").onclick = () => confirmDestPicker();
+  $("destLabelInput").addEventListener("input", () => {
+    destLabelTouched = true;
+    destSuggestedLabel = "";
+    $("destLabelInput").classList.remove("is-suggestion");
+  });
+  $("destLabelInput").addEventListener("keydown", e => {
+    if (e.key === "Enter") { e.preventDefault(); confirmDestPicker(); }
+  });
 
   $("north").onclick = () => map?.easeTo({ bearing: 0, duration: calm ? 0 : 450 });
   $("tilt").onclick = e => {
@@ -2594,8 +3372,9 @@
   });
   seg("seg", i => {
     prec = i; lastPrec = i; dirty = true;
-    if (i === 1) clearGuideRoute();
-    else if (guidedId) maybeRequestGuideRoute(true);
+    if (i === 1) clearRoute();
+    else maybeRequestRoute(true);
+    if (roomDest) evaluateArrival();
     if (!entered) return;
     if (sharing) {
       trackState = "IDLE";
@@ -2630,6 +3409,8 @@
     $("saveProfile").disabled = !isProfileDirty();
   }
   function openSheet() {
+    if (destPickerOpen) closeDestPicker();
+    if (!$("destCard").hidden) { $("destCard").hidden = true; syncDock(); }
     $("profileSheet").hidden = true;
     $("list").hidden = true;
     $("avatarMenu").hidden = true;
@@ -2638,8 +3419,11 @@
     $("scrim").hidden = false;
     $("sheet").hidden = false;
     updateSheetInfo();
+    syncGuidePill();
   }
   function openProfileSheet() {
+    if (destPickerOpen) closeDestPicker();
+    if (!$("destCard").hidden) { $("destCard").hidden = true; syncDock(); }
     $("sheet").hidden = true;
     $("list").hidden = true;
     $("avatarMenu").hidden = true;
@@ -2654,6 +3438,7 @@
     $("scrim").hidden = false;
     $("profileSheet").hidden = false;
     $("profileBtn").setAttribute("aria-expanded", "true");
+    syncGuidePill();
   }
   function closeSheet() {
     $("sheet").hidden = true;
@@ -2664,6 +3449,7 @@
     $("profileBtn").setAttribute("aria-expanded", "false");
     $("who").setAttribute("aria-expanded", "false");
     $("scrim").hidden = true;
+    syncGuidePill();
   }
   $("livePill").onclick = openSheet;
   $("shareOffBtn").onclick = () => {
@@ -2729,7 +3515,11 @@
   $("scrim").onclick = closeSheet;
   document.addEventListener("keydown", e => {
     if (e.key !== "Escape") return;
-    if (!$("noteComposer").hidden) {
+    if (destPickerOpen) {
+      closeDestPicker();
+    } else if (!$("destCard").hidden) {
+      closeDestCard();
+    } else if (!$("noteComposer").hidden) {
       closeNotePopover();
     } else if (!$("avatarMenu").hidden) {
       $("avatarMenu").hidden = true;
@@ -2868,8 +3658,9 @@
     myNote = ""; myNoteExp = 0; myNoteAt = 0; syncNoteUI();
     closeNotePopover();
     dismissLocationRequest();
+    cancelLongPress();
     sel = null; guidedId = null;
-    clearGuideRoute();
+    resetDestLifecycle();
     refreshCooldowns.clear();
     closeCard();
     syncGuideButton();
@@ -2995,6 +3786,7 @@
     localStorage.setItem("drift_onboarded", "1");
     previewPrec = null;
     $("onboardSheet").hidden = true;
+    syncGuidePill();
     if (!entered) $("ask").hidden = false;
     dirty = true;
     navigator.vibrate?.(8);

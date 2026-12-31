@@ -1,6 +1,7 @@
 // Drift serverless relay backed by Firebase Realtime Database.
-// Carries ONLY opaque AES-256-GCM ciphertext blobs (`loc`) for location + notes,
-// minimal nudge/ping metadata (`requests`, `pings`), and online presence (`/presence/{uid}`).
+// Carries ONLY opaque AES-256-GCM ciphertext blobs (`loc`, room `dest`) for location,
+// notes and the shared meetup point, minimal nudge/ping metadata (`requests`, `pings`),
+// and online presence (`/presence/{uid}`).
 (() => {
   const ACTIVE_CONN_KEY = "drift:activeConn";
   let rtdbMod = null;
@@ -189,6 +190,7 @@
     try { cur.unsubPeers?.(); } catch (_) { }
     try { cur.unsubReqs?.(); } catch (_) { }
     try { cur.unsubPings?.(); } catch (_) { }
+    try { cur.unsubDest?.(); } catch (_) { }
     try { cur.unsubConn?.(); } catch (_) { }
     try { await rtdbMod.onDisconnect(cur.peerRef).cancel(); } catch (_) { }
     try { await rtdbMod.remove(cur.peerRef); } catch (_) { }
@@ -196,7 +198,7 @@
     clearActiveConn(cur.id);
   }
 
-  async function connect({ room, id, uid, name, avatar, onPeers, onLoc, onHide, onRequest, onPing, onConn, onError }) {
+  async function connect({ room, id, uid, name, avatar, onPeers, onLoc, onHide, onRequest, onPing, onDest, onConn, onError }) {
     const seq = ++connectSeq;
     await disconnect(false);
     if (seq !== connectSeq) return;
@@ -212,10 +214,11 @@
     const peerRef = rtdbMod.ref(db, `rooms/${room}/peers/${id}`);
     const reqsRef = rtdbMod.ref(db, `rooms/${room}/requests`);
     const myPingRef = rtdbMod.ref(db, `rooms/${room}/pings/${uid}`);
+    const destRef = rtdbMod.ref(db, `rooms/${room}/dest`);
     const connRef = rtdbMod.ref(db, ".info/connected");
 
     const state = {
-      room, id, uid, peerRef, peersRef, reqsRef, myPingRef,
+      room, id, uid, peerRef, peersRef, reqsRef, myPingRef, destRef,
       name: String(name || "Friend").trim().slice(0, 40) || "Friend",
       avatar: avatar || null,
       sharing: false,
@@ -322,6 +325,16 @@
       }
       onPing?.({ by: p.by, at: p.at });
     }, () => { });
+
+    // Encrypted shared room destination (/rooms/{room}/dest): opaque { iv, ct, by, at } or null.
+    state.unsubDest = rtdbMod.onValue(destRef, snap => {
+      if (active !== state) return;
+      const val = snap.val();
+      if (val == null) { onDest?.(null); return; }
+      if (typeof val !== "object") return;
+      if (typeof val.iv !== "string" || typeof val.ct !== "string" || typeof val.by !== "string" || typeof val.at !== "number") return;
+      onDest?.({ iv: val.iv, ct: val.ct, by: val.by, at: val.at });
+    }, () => { });
   }
 
   async function sendLoc(blob) {
@@ -415,11 +428,40 @@
     } catch (_) { }
   }
 
+  // Writes the encrypted meetup envelope { iv, ct, by, at } to /rooms/{room}/dest.
+  async function setDestination(encryptedBlob) {
+    if (!active || !rtdbMod || !encryptedBlob) return false;
+    if (typeof encryptedBlob.iv !== "string" || typeof encryptedBlob.ct !== "string") return false;
+    try {
+      await rtdbMod.set(active.destRef, {
+        iv: encryptedBlob.iv,
+        ct: encryptedBlob.ct,
+        by: active.uid,
+        at: rtdbMod.serverTimestamp()
+      });
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  // Explicitly removes the shared meetup; leaving a room never calls this.
+  async function clearDestination() {
+    if (!active || !rtdbMod) return false;
+    try {
+      await rtdbMod.remove(active.destRef);
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
   window.DriftRelay = {
     isEnabled, connect, disconnect,
     sendLoc, sendHide, sendConnected, sendProfile,
     sendLocationRequest, clearLocationRequest,
     sendRefreshPing, clearRefreshPing,
+    setDestination, clearDestination,
     startPresence, stopPresence, watchFriendPresence,
     resyncAfterPageShow
   };
