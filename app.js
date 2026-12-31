@@ -1100,6 +1100,7 @@
     const btn = $("destSetBtn");
     if (btn.disabled) return;
     btn.disabled = true;
+    const ep = roomEpoch;
     const payload = {
       lat: destPickedLL[1],
       lng: destPickedLL[0],
@@ -1110,21 +1111,21 @@
     };
     try {
       const env = await encryptDestBlob(payload, authUser.uid, roomCryptoKey);
+      if (ep !== roomEpoch) return;
       const ok = await window.DriftRelay.setDestination(env);
+      if (ep !== roomEpoch) return;
       if (!ok) {
         btn.disabled = false;
         showToast("Could not set meetup point.", true);
         return;
       }
-      const ep = roomEpoch;
-      if (ep === roomEpoch) {
-        applyDecryptedDest(payload, { iv: env.iv, ct: env.ct, by: authUser.uid, at: payload.setAt });
-      }
+      applyDecryptedDest(payload, { iv: env.iv, ct: env.ct, by: authUser.uid, at: payload.setAt });
       closeDestPicker();
       frameDestToView();
       maybeRequestRoute(true);
       navigator.vibrate?.(8);
     } catch (_) {
+      if (ep !== roomEpoch) return;
       btn.disabled = false;
       showToast("Could not set meetup point.", true);
     }
