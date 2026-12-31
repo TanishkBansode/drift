@@ -291,6 +291,42 @@ button.person{display:flex;width:100%;justify-content:space-between;align-items:
 #destCrosshair.is-moving .dest-cross-stem{transform:translateY(-6px)}
 #destCrosshair.is-moving .dest-cross-shadow{transform:scale(.72);opacity:.55}
 
+/* Destination search (100% local, on-device) */
+#destSearchWrap{position:fixed;left:max(14px,env(safe-area-inset-left,0px));right:calc(72px + env(safe-area-inset-right,0px));top:calc(14px + env(safe-area-inset-top,0px));max-width:430px;z-index:4;pointer-events:none}
+body.dest-searching #destSearchWrap{z-index:60}
+#destSearchWrap[hidden]{display:none!important}
+#destSearchBar{pointer-events:auto;display:flex;align-items:center;gap:8px;min-height:46px;padding:0 6px 0 12px;border-radius:999px;background:var(--g);border:1px solid var(--line);box-shadow:var(--shadow-chip);backdrop-filter:blur(12px);-webkit-backdrop-filter:blur(12px)}
+[data-theme="light"] #destSearchBar{box-shadow:var(--shadow-chip),inset 0 1px 0 rgba(255,255,255,.65)}
+#destSearchBar:focus-within{border-color:color-mix(in srgb,var(--focus) 42%,transparent);box-shadow:var(--shadow-chip),0 0 0 2px color-mix(in srgb,var(--focus) 16%,transparent)}
+[data-theme="light"] #destSearchBar:focus-within{box-shadow:var(--shadow-chip),0 0 0 2px color-mix(in srgb,var(--focus) 16%,transparent),inset 0 1px 0 rgba(255,255,255,.65)}
+.dest-search-glass{flex:none;display:grid;place-items:center;color:var(--dim)}
+#destSearchInput{flex:1;min-width:0;width:100%;height:44px;border:0;outline:none;background:transparent;font:inherit;font-size:16px;line-height:1.2;color:var(--ink);padding:0;-webkit-appearance:none;appearance:none}
+#destSearchInput::placeholder{color:var(--dim)}
+#destSearchInput:focus,#destSearchInput:focus-visible{box-shadow:none;outline:none}
+#destSearchInput::-webkit-search-cancel-button,#destSearchInput::-webkit-search-decoration{-webkit-appearance:none;appearance:none;display:none}
+.dest-search-spinner{flex:none;width:16px;height:16px;border-radius:50%;border:2px solid var(--line);border-top-color:var(--dim);animation:spin .7s linear infinite}
+#destSearchClear{flex:none;width:34px;height:34px;border-radius:50%;display:grid;place-items:center;font-size:12px;color:var(--dim);padding:0}
+#destSearchClear:hover{color:var(--ink);background:var(--surface-2)}
+#destSearchResults{pointer-events:auto;margin-top:8px;max-height:min(44vh, 320px);max-height:min(44dvh, 320px);overflow-y:auto;-webkit-overflow-scrolling:touch;overscroll-behavior:contain;background:var(--g);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow-sheet);backdrop-filter:blur(16px);-webkit-backdrop-filter:blur(16px);padding:4px}
+[data-theme="light"] #destSearchResults{box-shadow:var(--shadow-sheet),inset 0 1px 0 rgba(255,255,255,.65)}
+.dest-search-head{font-size:11px;font-weight:600;letter-spacing:.07em;text-transform:uppercase;color:var(--dim);padding:7px 10px 5px}
+.dest-search-row{display:flex;align-items:center;gap:10px;width:100%;min-height:50px;padding:7px 10px;border-radius:13px;text-align:left;color:var(--ink);background:transparent;border:0}
+.dest-search-row:hover,.dest-search-row.is-active{background:var(--surface-2)}
+.dest-search-row.is-active{box-shadow:inset 0 0 0 1.5px var(--line)}
+[data-theme="dark"] .dest-search-row.is-active{background:color-mix(in srgb,var(--ink) 12%,transparent)}
+.dest-search-row:active{transform:none}
+.dest-search-ico{flex:none;width:34px;height:34px;border-radius:50%;display:grid;place-items:center;background:var(--surface-2);color:var(--dim)}
+.dest-search-row:hover .dest-search-ico,.dest-search-row.is-active .dest-search-ico{color:var(--ink)}
+.dest-search-text{flex:1;min-width:0;display:block}
+.dest-search-name{display:block;font-size:14.5px;font-weight:600;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dest-search-name mark{background:color-mix(in srgb,var(--primary) 14%,transparent);color:inherit;border-radius:4px;padding:0 1px;font-weight:700}
+.dest-search-sub{display:block;margin-top:1px;font-size:12px;line-height:1.3;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.dest-search-note{padding:11px 10px 12px;font-size:13px;line-height:1.4;color:var(--dim)}
+.dest-search-note b{display:block;font-size:13.5px;font-weight:600;color:var(--dim);line-height:1.35}
+.dest-search-note span{display:block;margin-top:2px}
+.dest-search-loading{padding:12px 10px;font-size:13px;line-height:1.35;color:var(--dim)}
+body.dest-searching #destPicker{visibility:hidden;opacity:0;pointer-events:none}
+
 /* Room tab meetup summary + arrived badge */
 .meetup-summary{width:100%;display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 12px;border-radius:16px;background:color-mix(in srgb,var(--ink) 5%,transparent);border:1px solid var(--line);margin-bottom:10px;text-align:left}
 .meetup-summary:hover{background:color-mix(in srgb,var(--ink) 8%,transparent)}
@@ -315,6 +351,7 @@ button.person{display:flex;width:100%;justify-content:space-between;align-items:
 #reqBannerText{flex:1;min-width:0;font-size:13.5px;font-weight:500;color:var(--ink);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #reqBannerShare{min-height:36px;padding:6px 14px;font-size:13px;border-radius:14px;flex:none}
 body.has-invite #reqBanner{top:calc(84px + env(safe-area-inset-top,0px))}
+body.dest-searching #inviteBanner,body.dest-searching #reqBanner{display:none!important}
 .handoff-bar{margin-top:10px;padding:9px 10px 9px 12px;border-radius:14px;background:var(--surface-2);border:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:8px}
 .handoff-text{flex:1;min-width:0;font-size:12.5px;color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .handoff-text b{color:var(--ink);font-weight:600}
@@ -588,6 +625,16 @@ body.has-invite #toastContainer{top:calc(88px + env(safe-area-inset-top,0px))}
  </div>
  <input id="destLabelInput" maxlength="40" placeholder="Name this spot (optional)" autocomplete="off" aria-label="Meetup point name">
  <button type="button" id="destSetBtn" class="go dest-set-btn">Set destination</button>
+</div>
+
+<div id="destSearchWrap" hidden>
+ <div id="destSearchBar" role="search">
+  <span class="dest-search-glass" aria-hidden="true"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="16.5" y1="16.5" x2="21" y2="21"/></svg></span>
+  <input id="destSearchInput" type="search" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Search places, roads, or coords…" aria-label="Search places, roads, or coordinates" aria-expanded="false" aria-controls="destSearchResults" aria-autocomplete="list" role="combobox" enterkeyhint="search">
+  <span id="destSearchSpinner" class="dest-search-spinner" hidden aria-hidden="true"></span>
+  <button type="button" id="destSearchClear" aria-label="Clear search" hidden>✕</button>
+ </div>
+ <div id="destSearchResults" role="listbox" aria-label="Destination search results" hidden></div>
 </div>
 
 <div id="destCrosshair" hidden aria-hidden="true">

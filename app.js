@@ -503,6 +503,12 @@
   let gotFirstDest = false, destHydrated = false, destSeq = 0, destLocalClear = false;
   const arrivedByUid = new Map(); // member key (uid or peer id) -> boolean
   let destPickerOpen = false, destPickedLL = null, destLabelTouched = false, destSuggestedLabel = "";
+  // Local destination search state (zero-knowledge: query text stays in memory only).
+  let destSearchWorker = null, destSearchWorkerToken = 0, destSearchReqId = 0, destSearchTimer = null;
+  let destSearchOpen = false, destSearchPending = false, destSearchWarming = false, destSearchExpanding = false;
+  let destSearchHasResponse = false, destSearchShortLink = false, destSearchExhausted = false, destSearchUnavailable = false;
+  let destSearchFailed = false, destSearchResults = [], destSearchShown = [], destSearchActive = -1, destSearchQueryText = "";
+  let destSearchPickLL = null, destSearchLocked = false, destSearchPickedLabel = "", destSearchFlyTarget = null;
   let destHit = null, destCrossPoint = null;
   let longPressTimer = null, longPressStart = null;
   let suppressMapClickUntil = 0;
@@ -874,6 +880,11 @@
     destPickedLL = null;
     destSuggestedLabel = "";
     destLabelTouched = false;
+    destSearchPickLL = null;
+    destSearchLocked = false;
+    destSearchPickedLabel = "";
+    destSearchFlyTarget = null;
+    resetDestSearch({ terminateWorker: true });
     resetArrivalState();
     if (destPickerOpen) closeDestPicker();
     $("destCard").hidden = true;
@@ -1010,11 +1021,35 @@
   }
   function updateDestPickerPoint(allowSuggest = true) {
     if (!destPickerOpen || !map) return;
-    try {
-      const pt = destCrosshairPoint();
-      const llObj = map.unproject(pt);
-      destPickedLL = [llObj.lng, llObj.lat];
-    } catch (_) { }
+    if (destSearchFlyTarget) {
+      // A search-selected result is flying under the crosshair: keep its exact
+      // coordinates until the fly's own moveend lands (prevents mid-flight confirm drift).
+      destPickedLL = [destSearchFlyTarget[0], destSearchFlyTarget[1]];
+    } else {
+      try {
+        const pt = destCrosshairPoint();
+        const llObj = map.unproject(pt);
+        destPickedLL = [llObj.lng, llObj.lat];
+      } catch (_) { }
+    }
+    // Smart label unlock: a chosen search result name stays locked while the
+    // crosshair remains near the picked coordinate; panning >120 m away resumes
+    // normal reverse-lookup unless the user manually typed a label.
+    if (destSearchPickLL && !destLabelTouched && destPickedLL) {
+      if (roughDistM(destSearchPickLL, destPickedLL) > 120) {
+        destSearchPickLL = null;
+        if (destSearchLocked) {
+          destSearchLocked = false;
+          const inp = $("destLabelInput");
+          if (inp && destSearchPickedLabel && inp.value.trim() === destSearchPickedLabel) {
+            inp.value = "";
+            inp.placeholder = "Name this spot (optional)";
+          }
+          destSearchPickedLabel = "";
+        }
+      }
+    }
+    if (destSearchLocked) return;
     if (!allowSuggest || destLabelTouched) return;
     const input = $("destLabelInput");
     const sug = queryDestSuggestion();
@@ -1063,12 +1098,14 @@
     }
     positionDestCrosshair();
     updateDestPickerPoint(true);
+    openDestSearchUI();
     requestAnimationFrame(() => { if (destPickerOpen) updateDestPickerPoint(true); });
     syncDock();
     syncGuidePill();
     dirty = true;
   }
   function closeDestPicker(opts = {}) {
+    closeDestSearchUI();
     if (!destPickerOpen) return;
     destPickerOpen = false;
     $("destPicker").hidden = true;
@@ -1129,6 +1166,656 @@
       btn.disabled = false;
       showToast("Could not set meetup point.", true);
     }
+  }
+
+  // ----- local destination search (100% on-device, zero external geocoding) -----
+  // Query text is only posted to the local module worker, never put in URLs,
+  // headers, storage, logs, or persisted state; it is cleared on teardown.
+  const SEARCH_SEED_MAX = 400;
+  const SEARCH_SEED_LAYERS = [
+    ["poi", 120],
+    ["transportation_name", 90],
+    ["place", 60],
+    ["park", 40],
+    ["water_name", 30],
+    ["waterway", 20],
+    ["aerodrome_label", 20]
+  ];
+  const SEARCH_ICON_SVG = (() => {
+    const wrap = body => `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${body}</svg>`;
+    return {
+      coords: wrap('<circle cx="12" cy="12" r="6.5"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/>'),
+      road: wrap('<path d="M8 21 10.5 3M16 21 13.5 3"/><path d="M12 6v2.5M12 11.5V14M12 18v2.5"/>'),
+      area: wrap('<path d="M12 21s7-6.1 7-11.3A7 7 0 0 0 5 9.7C5 14.9 12 21 12 21Z"/><circle cx="12" cy="9.7" r="2.4"/>'),
+      medical: wrap('<rect x="3.5" y="6.5" width="17" height="13" rx="2.5"/><path d="M12 10v6M9 13h6"/>'),
+      transit: wrap('<rect x="5" y="3.5" width="14" height="13.5" rx="3"/><path d="M5 11h14M8.5 20.5 10 17M15.5 20.5 14 17"/><circle cx="8.5" cy="14" r="1" fill="currentColor" stroke="none"/><circle cx="15.5" cy="14" r="1" fill="currentColor" stroke="none"/>'),
+      airport: wrap('<path d="M21 16v-2l-8-5V3.5a1.5 1.5 0 0 0-3 0V9l-8 5v2l8-2.5V19l-2 1.5V22l3.5-1 3.5 1v-1.5L13 19v-5.5Z"/>'),
+      food: wrap('<path d="M4.5 8h12v4.5a5 5 0 0 1-5 5h-2a5 5 0 0 1-5-5Z"/><path d="M16.5 9h1.3a2.6 2.6 0 0 1 0 5.2h-1.3"/><path d="M8 4v1.5M12 4v1.5"/>'),
+      park: wrap('<path d="M12 21v-4.5"/><path d="M12 3 5.8 11H9l-3.6 4.8h13.2L15 11h3.2Z"/>'),
+      water: wrap('<path d="M2.5 8.5c2-1.4 4-1.4 6 0s4 1.4 6 0 4-1.4 6 0"/><path d="M2.5 13.5c2-1.4 4-1.4 6 0s4 1.4 6 0 4-1.4 6 0"/><path d="M2.5 18.5c2-1.4 4-1.4 6 0s4 1.4 6 0 4-1.4 6 0"/>'),
+      landmark: wrap('<path d="m12 3 2.6 5.4 5.9.8-4.3 4.1 1 5.9L12 16.4l-5.2 2.8 1-5.9-4.3-4.1 5.9-.8Z"/>'),
+      shop: wrap('<path d="M6 8h12l1 12H5Z"/><path d="M9 8V6.5a3 3 0 0 1 6 0V8"/>'),
+      place: wrap('<circle cx="12" cy="12" r="9"/><path d="m15.8 8.2-2.2 5.4-5.4 2.2 2.2-5.4Z"/>')
+    };
+  })();
+  function searchCenter() {
+    if (destPickedLL && Number.isFinite(destPickedLL[0]) && Number.isFinite(destPickedLL[1])) {
+      return [destPickedLL[0], destPickedLL[1]];
+    }
+    if (map) {
+      try {
+        const c = map.getCenter();
+        if (Number.isFinite(c.lng) && Number.isFinite(c.lat)) return [c.lng, c.lat];
+      } catch (_) { }
+    }
+    if (meHasFix && lastCoords) return [lastCoords.longitude, lastCoords.latitude];
+    return null;
+  }
+  function searchUserPos() {
+    return meHasFix && lastCoords && Number.isFinite(lastCoords.longitude) && Number.isFinite(lastCoords.latitude)
+      ? [lastCoords.longitude, lastCoords.latitude] : null;
+  }
+  function seedGeometryLngLat(geom) {
+    if (!geom || typeof geom !== "object") return null;
+    if (geom.type === "GeometryCollection") {
+      for (const g of (geom.geometries || [])) { const p = seedGeometryLngLat(g); if (p) return p; }
+      return null;
+    }
+    const pts = [];
+    const collect = (arr, depth) => {
+      if (!Array.isArray(arr) || pts.length >= 96 || depth > 8) return;
+      if (arr.length >= 2 && typeof arr[0] === "number" && typeof arr[1] === "number") {
+        if (Number.isFinite(arr[0]) && Number.isFinite(arr[1])) pts.push([arr[0], arr[1]]);
+        return;
+      }
+      for (const item of arr) { if (pts.length >= 96) break; collect(item, depth + 1); }
+    };
+    collect(geom.coordinates, 0);
+    if (!pts.length) return null;
+    if (geom.type === "Point") return pts[0];
+    if (geom.type === "LineString" || geom.type === "MultiLineString") return pts[Math.floor(pts.length / 2)] || pts[0];
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (const [x, y] of pts) {
+      if (x < minX) minX = x; if (x > maxX) maxX = x;
+      if (y < minY) minY = y; if (y > maxY) maxY = y;
+    }
+    if (!Number.isFinite(minX) || !Number.isFinite(minY) || !Number.isFinite(maxX) || !Number.isFinite(maxY)) return null;
+    return [(minX + maxX) / 2, (minY + maxY) / 2];
+  }
+  function collectSearchSeedFeatures() {
+    if (!map || typeof map.querySourceFeatures !== "function") return [];
+    const out = [], seen = new Set();
+    try {
+      for (const [sourceLayer, capPerLayer] of SEARCH_SEED_LAYERS) {
+        if (out.length >= SEARCH_SEED_MAX) break;
+        let feats = [];
+        try { feats = map.querySourceFeatures("o", { sourceLayer }) || []; } catch (_) { continue; }
+        let added = 0;
+        for (const f of feats) {
+          if (out.length >= SEARCH_SEED_MAX || added >= capPerLayer) break;
+          const p = f?.properties || {};
+          const rawName = typeof p.name === "string" ? p.name.trim() : "";
+          if (!rawName) continue;
+          const pt = seedGeometryLngLat(f.geometry);
+          if (!pt) continue;
+          const lng = pt[0], lat = pt[1];
+          if (!Number.isFinite(lng) || !Number.isFinite(lat) || lng < -180 || lng > 180 || lat < -90 || lat > 90) continue;
+          const key = `${sourceLayer}|${rawName}|${lng.toFixed(4)},${lat.toFixed(4)}`;
+          if (seen.has(key)) continue;
+          seen.add(key);
+          const item = { layer: sourceLayer, name: rawName, lat, lng };
+          if (typeof p.name_en === "string" && p.name_en.trim()) item.name_en = p.name_en.trim();
+          if (typeof p.name_latin === "string" && p.name_latin.trim()) item.name_latin = p.name_latin.trim();
+          if (typeof p.class === "string" && p.class) item.class = p.class;
+          if (typeof p.subclass === "string" && p.subclass) item.subclass = p.subclass;
+          const rank = Number(p.rank);
+          if (Number.isFinite(rank)) item.rank = rank;
+          out.push(item);
+          added++;
+        }
+      }
+    } catch (_) { }
+    return out;
+  }
+  function failDestSearchWorker(w, token) {
+    if (w) { try { w.terminate(); } catch (_) { } }
+    if (destSearchWorker === w) destSearchWorker = null;
+    if (token !== undefined && token !== destSearchWorkerToken) return;
+    destSearchFailed = true;
+    destSearchWarming = false;
+    destSearchExpanding = false;
+    destSearchPending = false;
+    if (destPickerOpen && destSearchOpen) {
+      if (!destSearchResults.length) destSearchUnavailable = true;
+      renderSearchPanel();
+    }
+    syncSearchSpinner();
+  }
+  function ensureSearchWorker() {
+    if (destSearchWorker) return destSearchWorker;
+    if (typeof Worker === "undefined") { destSearchFailed = true; return null; }
+    const token = ++destSearchWorkerToken;
+    try {
+      const w = new Worker("./search-worker.js", { type: "module" });
+      destSearchWorker = w;
+      destSearchFailed = false;
+      w.onmessage = e => {
+        if (destSearchWorker !== w || token !== destSearchWorkerToken) return;
+        handleSearchWorkerMessage(e.data);
+      };
+      w.onerror = e => {
+        e?.preventDefault?.();
+        failDestSearchWorker(w, token);
+      };
+      w.onmessageerror = () => { failDestSearchWorker(w, token); };
+      return w;
+    } catch (_) {
+      destSearchWorker = null;
+      destSearchFailed = true;
+      return null;
+    }
+  }
+  function postDestSearch(msg) {
+    if (destSearchFailed) destSearchFailed = false;
+    const w = ensureSearchWorker();
+    if (!w) return null;
+    const token = destSearchWorkerToken;
+    try { w.postMessage(msg); return w; }
+    catch (_) { failDestSearchWorker(w, token); return null; }
+  }
+  function searchNum(v) {
+    if (typeof v === "number") return Number.isFinite(v) ? v : NaN;
+    if (typeof v === "string" && v.trim() !== "") { const n = Number(v); return Number.isFinite(n) ? n : NaN; }
+    return NaN;
+  }
+  function isValidSearchResult(r) {
+    if (!r || typeof r !== "object") return false;
+    const lat = searchNum(r.lat), lng = searchNum(r.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) return false;
+    return typeof r.name === "string" && r.name.trim().length > 0;
+  }
+  function handleSearchWorkerMessage(msg) {
+    if (!msg || typeof msg !== "object" || !destPickerOpen) return;
+    if (msg.type === "status") {
+      destSearchWarming = !!msg.warming;
+      destSearchExpanding = !!msg.expanding;
+      if (!destSearchOpen) return;
+      if (!destSearchHasResponse || destSearchResults.length === 0) renderSearchPanel();
+      syncSearchSpinner();
+      return;
+    }
+    if (msg.type !== "results" || msg.reqId !== destSearchReqId) return;
+    destSearchPending = false;
+    if (!destSearchOpen) { syncSearchSpinner(); return; }
+    destSearchHasResponse = true;
+    destSearchShortLink = !!msg.shortLinkHint;
+    destSearchExhausted = !!msg.exhausted;
+    destSearchExpanding = !!msg.expanding && !msg.exhausted;
+    destSearchUnavailable = false;
+    destSearchResults = Array.isArray(msg.results) ? msg.results.filter(isValidSearchResult) : [];
+    destSearchActive = -1;
+    renderSearchPanel();
+    syncSearchSpinner();
+  }
+  function searchResultIcon(r) {
+    const kind = String(r?.kind || "").toLowerCase();
+    const cat = String(r?.category || "").toLowerCase();
+    let key = "place";
+    if (kind === "coords") key = "coords";
+    else if (kind === "road") key = "road";
+    else if (kind === "area") key = "area";
+    else if (/airport|aerodrome|airfield/.test(cat)) key = "airport";
+    else if (/hospital|clinic|medical|doctor|pharmacy|dentist|health/.test(cat)) key = "medical";
+    else if (/rail|train|station|transit|bus|tram|subway|metro|ferry|harbou?r/.test(cat)) key = "transit";
+    else if (/cafe|coffee|restaurant|food|bar|pub|fast_food|bakery|ice_cream|dining/.test(cat)) key = "food";
+    else if (/park|garden|forest|grass|playground|pitch|nature|wood|recreation/.test(cat)) key = "park";
+    else if (/water|lake|river|sea|ocean|bay|pond|beach|swim|stream|canal/.test(cat)) key = "water";
+    else if (/landmark|monument|museum|attraction|tourism|viewpoint|historic|theatre|theater|cinema|art|memorial/.test(cat)) key = "landmark";
+    else if (/shop|store|mall|market|supermarket|bank|atm|hotel|lodging|retail|commercial/.test(cat)) key = "shop";
+    return SEARCH_ICON_SVG[key] || SEARCH_ICON_SVG.place;
+  }
+  function searchResultSubtitle(r) {
+    const kind = String(r.kind || "").toLowerCase();
+    const parts = [];
+    const sub = typeof r.subtitle === "string" ? r.subtitle.replace(/\s+/g, " ").trim() : "";
+    const area = typeof r.area === "string" ? r.area.replace(/\s+/g, " ").trim() : "";
+    if (sub) {
+      parts.push(sub);
+      if (area && !sub.toLowerCase().includes(area.toLowerCase())) parts.push(area);
+    } else if (kind === "coords") {
+      parts.push("Coordinates");
+      if (area) parts.push(area);
+    } else {
+      if (r.category) parts.push(String(r.category).replace(/[_-]+/g, " "));
+      if (area) parts.push(area);
+    }
+    const dist = searchNum(r.distanceM);
+    if (Number.isFinite(dist) && dist >= 0) {
+      const txt = fm(dist);
+      if (!parts.some(p => p.includes(txt))) parts.push(txt);
+    }
+    return parts.join(" · ") || "Place";
+  }
+  function appendSearchHighlight(el, text, query) {
+    const q = String(query || "").trim();
+    if (!q) { el.textContent = text; return; }
+    let re;
+    try { re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu"); }
+    catch (_) { el.textContent = text; return; }
+    let last = 0, m, guard = 0;
+    while ((m = re.exec(text)) && guard++ < 200) {
+      if (!m[0]) { re.lastIndex++; continue; }
+      if (m.index > last) el.appendChild(document.createTextNode(text.slice(last, m.index)));
+      const mark = document.createElement("mark");
+      mark.textContent = m[0];
+      el.appendChild(mark);
+      last = m.index + m[0].length;
+    }
+    if (last < text.length) el.appendChild(document.createTextNode(text.slice(last)));
+  }
+  function renderSearchPanel() {
+    const res = $("destSearchResults");
+    if (!res || !destSearchOpen) return;
+    res.replaceChildren();
+    const searchInp = $("destSearchInput");
+    if (searchInp) searchInp.removeAttribute("aria-activedescendant");
+    destSearchShown = [];
+    destSearchActive = -1;
+    const note = (title, sub) => {
+      const d = document.createElement("div");
+      d.className = "dest-search-note";
+      if (title) { const b = document.createElement("b"); b.textContent = title; d.appendChild(b); }
+      if (sub) { const s = document.createElement("span"); s.textContent = sub; d.appendChild(s); }
+      return d;
+    };
+    const loading = text => {
+      const d = document.createElement("div");
+      d.className = "dest-search-loading";
+      d.textContent = text;
+      return d;
+    };
+    if (destSearchUnavailable) {
+      res.appendChild(note("Search is unavailable right now", "Local search will retry on your next search."));
+      return;
+    }
+    if (destSearchShortLink && destSearchResults.length === 0) {
+      res.appendChild(note("Short map links can't be resolved privately", "Paste coordinates or copy the full URL after opening the link."));
+      return;
+    }
+    if (!destSearchHasResponse) {
+      res.appendChild(loading(destSearchWarming ? "Preparing local map data…" : "Searching nearby…"));
+      return;
+    }
+    if (destSearchResults.length === 0) {
+      if (destSearchWarming) { res.appendChild(loading("Preparing local map data…")); return; }
+      if (destSearchExpanding) { res.appendChild(loading("Looking a little farther…")); return; }
+      const emptyQuery = destSearchQueryText === "";
+      if (emptyQuery) res.appendChild(note("No nearby places yet", "Pan the map to load local labels, or type to search."));
+      else res.appendChild(note("No local matches near this area", "Pan the map closer or paste coordinates — search stays 100% on-device."));
+      return;
+    }
+    const emptyQuery = destSearchQueryText === "";
+    const rows = emptyQuery ? destSearchResults.slice(0, 5) : destSearchResults.slice(0, 12);
+    destSearchShown = rows;
+    if (emptyQuery) {
+      const head = document.createElement("div");
+      head.className = "dest-search-head";
+      head.textContent = "Nearby";
+      res.appendChild(head);
+    }
+    rows.forEach((r, i) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "dest-search-row";
+      btn.id = `destSearchRow${i}`;
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", "false");
+      btn.dataset.idx = String(i);
+      const ico = document.createElement("span");
+      ico.className = "dest-search-ico";
+      ico.setAttribute("aria-hidden", "true");
+      ico.innerHTML = searchResultIcon(r);
+      const txt = document.createElement("span");
+      txt.className = "dest-search-text";
+      const nm = document.createElement("span");
+      nm.className = "dest-search-name";
+      appendSearchHighlight(nm, String(r.name).replace(/\s+/g, " ").trim().slice(0, 120), destSearchQueryText);
+      const sub = document.createElement("span");
+      sub.className = "dest-search-sub";
+      sub.textContent = searchResultSubtitle(r);
+      txt.appendChild(nm);
+      txt.appendChild(sub);
+      btn.appendChild(ico);
+      btn.appendChild(txt);
+      res.appendChild(btn);
+    });
+    syncSearchActiveRow(false);
+  }
+  function syncSearchActiveRow(scroll) {
+    const res = $("destSearchResults"), inp = $("destSearchInput");
+    if (!res) return;
+    const rows = res.querySelectorAll(".dest-search-row");
+    rows.forEach((el, i) => {
+      const on = i === destSearchActive;
+      el.classList.toggle("is-active", on);
+      el.setAttribute("aria-selected", on ? "true" : "false");
+      if (on && scroll) el.scrollIntoView({ block: "nearest" });
+    });
+    if (inp) {
+      if (destSearchActive >= 0 && destSearchActive < rows.length) inp.setAttribute("aria-activedescendant", `destSearchRow${destSearchActive}`);
+      else inp.removeAttribute("aria-activedescendant");
+    }
+  }
+  function syncSearchSpinner() {
+    const sp = $("destSearchSpinner");
+    if (sp) sp.hidden = !(destSearchWarming || destSearchExpanding || destSearchPending);
+  }
+  function syncSearchClear() {
+    const inp = $("destSearchInput"), btn = $("destSearchClear");
+    if (inp && btn) btn.hidden = inp.value.length === 0;
+  }
+  function warmSearchWorker(center, opts = {}) {
+    if (!destPickerOpen) return;
+    const c = center || searchCenter();
+    if (!c) return;
+    const msg = { type: "warm", center: [c[0], c[1]], tileJsonUrl: TILE_JSON_URL };
+    const up = searchUserPos();
+    if (up) msg.userPos = up;
+    if (!opts.noSeeds) {
+      const seeds = collectSearchSeedFeatures();
+      if (seeds.length) msg.seedFeatures = seeds;
+    }
+    const w = postDestSearch(msg);
+    if (!w) { destSearchWarming = false; syncSearchSpinner(); }
+  }
+  function prepareSearchQueryUI() {
+    clearTimeout(destSearchTimer);
+    destSearchTimer = null;
+    destSearchReqId++;
+    destSearchPending = true;
+    destSearchHasResponse = false;
+    destSearchShortLink = false;
+    destSearchExhausted = false;
+    destSearchExpanding = false;
+    destSearchUnavailable = false;
+    destSearchResults = [];
+    destSearchShown = [];
+    destSearchActive = -1;
+    renderSearchPanel();
+    syncSearchSpinner();
+  }
+  function dispatchSearchQuery() {
+    clearTimeout(destSearchTimer);
+    destSearchTimer = null;
+    if (!destPickerOpen || !destSearchOpen) return;
+    const input = $("destSearchInput");
+    const text = input ? input.value.trim() : "";
+    destSearchQueryText = text;
+    const reqId = ++destSearchReqId;
+    destSearchPending = true;
+    destSearchHasResponse = false;
+    destSearchShortLink = false;
+    destSearchExhausted = false;
+    destSearchExpanding = false;
+    destSearchUnavailable = false;
+    destSearchResults = [];
+    destSearchShown = [];
+    destSearchActive = -1;
+    renderSearchPanel();
+    syncSearchSpinner();
+    const center = searchCenter();
+    if (!center) {
+      destSearchPending = false;
+      destSearchUnavailable = true;
+      renderSearchPanel();
+      syncSearchSpinner();
+      return;
+    }
+    const msg = { type: "query", reqId, text, center, allowExpand: true, tileJsonUrl: TILE_JSON_URL };
+    const up = searchUserPos();
+    if (up) msg.userPos = up;
+    const w = postDestSearch(msg);
+    if (!w) {
+      destSearchPending = false;
+      destSearchUnavailable = true;
+      renderSearchPanel();
+      syncSearchSpinner();
+    }
+  }
+  function openDestSearchDropdown() {
+    if (!destPickerOpen) return;
+    const wrap = $("destSearchWrap"), res = $("destSearchResults"), inp = $("destSearchInput");
+    if (!wrap || !res || !inp) return;
+    if (destSearchFailed) destSearchFailed = false;
+    destSearchOpen = true;
+    wrap.classList.add("is-open");
+    res.hidden = false;
+    inp.setAttribute("aria-expanded", "true");
+    document.body.classList.add("dest-searching");
+    dispatchSearchQuery();
+  }
+  function closeDestSearchDropdown(blurInput = false) {
+    clearTimeout(destSearchTimer);
+    destSearchTimer = null;
+    if (destSearchOpen) destSearchOpen = false;
+    destSearchReqId++;
+    destSearchPending = false;
+    destSearchHasResponse = false;
+    destSearchShortLink = false;
+    destSearchExhausted = false;
+    destSearchUnavailable = false;
+    destSearchResults = [];
+    destSearchShown = [];
+    destSearchActive = -1;
+    destSearchQueryText = "";
+    const wrap = $("destSearchWrap");
+    if (wrap) wrap.classList.remove("is-open");
+    const res = $("destSearchResults");
+    if (res) { res.hidden = true; res.replaceChildren(); }
+    const inp = $("destSearchInput");
+    if (inp) {
+      inp.setAttribute("aria-expanded", "false");
+      inp.removeAttribute("aria-activedescendant");
+      if (blurInput) inp.blur();
+    }
+    document.body.classList.remove("dest-searching");
+    syncSearchSpinner();
+    if (destPickerOpen) positionDestCrosshair();
+  }
+  function openDestSearchUI() {
+    if (!destPickerOpen) return;
+    closeDestSearchDropdown(false);
+    destSearchReqId++;
+    destSearchFailed = false;
+    destSearchWarming = false;
+    destSearchExpanding = false;
+    destSearchPending = false;
+    destSearchHasResponse = false;
+    destSearchShortLink = false;
+    destSearchExhausted = false;
+    destSearchUnavailable = false;
+    destSearchResults = [];
+    destSearchShown = [];
+    destSearchActive = -1;
+    destSearchQueryText = "";
+    destSearchPickLL = null;
+    destSearchLocked = false;
+    destSearchPickedLabel = "";
+    destSearchFlyTarget = null;
+    const inp = $("destSearchInput");
+    if (inp) inp.value = "";
+    syncSearchClear();
+    syncSearchSpinner();
+    const wrap = $("destSearchWrap");
+    if (wrap) { wrap.hidden = false; wrap.classList.remove("is-open"); }
+    const res = $("destSearchResults");
+    if (res) { res.hidden = true; res.replaceChildren(); }
+    const tl = $("topLeft");
+    if (tl) tl.hidden = true;
+    document.body.classList.remove("dest-searching");
+    warmSearchWorker(searchCenter());
+  }
+  function closeDestSearchUI() {
+    closeDestSearchDropdown(false);
+    clearTimeout(destSearchTimer);
+    destSearchTimer = null;
+    destSearchReqId++;
+    destSearchPickLL = null;
+    destSearchLocked = false;
+    destSearchPickedLabel = "";
+    destSearchFlyTarget = null;
+    destSearchQueryText = "";
+    destSearchFailed = false;
+    const inp = $("destSearchInput");
+    if (inp) { inp.value = ""; inp.blur(); }
+    syncSearchClear();
+    syncSearchSpinner();
+    const wrap = $("destSearchWrap");
+    if (wrap) wrap.hidden = true;
+    const res = $("destSearchResults");
+    if (res) { res.hidden = true; res.replaceChildren(); }
+    const tl = $("topLeft");
+    if (tl) tl.hidden = false;
+    document.body.classList.remove("dest-searching");
+  }
+  function resetDestSearch(opts = {}) {
+    closeDestSearchUI();
+    destSearchWarming = false;
+    destSearchExpanding = false;
+    destSearchPending = false;
+    syncSearchSpinner();
+    if (opts.terminateWorker) {
+      destSearchWorkerToken++;
+      const w = destSearchWorker;
+      destSearchWorker = null;
+      if (w) { try { w.terminate(); } catch (_) { } }
+      destSearchFailed = false;
+      destSearchHasResponse = false;
+      destSearchResults = [];
+      destSearchShown = [];
+      destSearchActive = -1;
+    }
+  }
+  function selectSearchResultAt(index) {
+    if (!destSearchOpen || index < 0 || index >= destSearchShown.length) return;
+    selectSearchResult(destSearchShown[index]);
+  }
+  function selectSearchResult(result) {
+    if (!destPickerOpen || !map || !result) return;
+    const lat = searchNum(result.lat), lng = searchNum(result.lng);
+    if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) return;
+    const kind = String(result.kind || "").toLowerCase();
+    closeDestSearchDropdown(false);
+    $("destSearchInput").blur();
+    destPickedLL = [lng, lat];
+    destSearchFlyTarget = [lng, lat];
+    const zoomNow = Number.isFinite(map.getZoom()) ? map.getZoom() : 0;
+    const targetZoom = Math.max(zoomNow, kind === "area" ? 13.5 : 16);
+    const padding = destPickerPadding();
+    try {
+      map.flyTo({ center: [lng, lat], zoom: targetZoom, padding, duration: calm ? 0 : 620, essential: true });
+    } catch (_) {
+      try { map.jumpTo({ center: [lng, lat], zoom: targetZoom, padding }); destSearchFlyTarget = null; }
+      catch (__) { destSearchFlyTarget = null; }
+    }
+    const input = $("destLabelInput");
+    const isCoords = kind === "coords" || kind === "coordinates";
+    const chosen = isCoords ? "" : String(result.name || "").replace(/\s+/g, " ").trim().slice(0, DEST_LABEL_MAX);
+    destLabelTouched = false;
+    destSuggestedLabel = "";
+    input.classList.remove("is-suggestion");
+    input.placeholder = "Name this spot (optional)";
+    if (chosen) {
+      input.value = chosen;
+      destSearchPickLL = [lng, lat];
+      destSearchLocked = true;
+      destSearchPickedLabel = chosen;
+    } else {
+      input.value = "";
+      destSearchPickLL = null;
+      destSearchLocked = false;
+      destSearchPickedLabel = "";
+    }
+    positionDestCrosshair();
+    warmSearchWorker([lng, lat], { noSeeds: true });
+    try { navigator.vibrate?.(8); } catch (_) { }
+    dirty = true;
+  }
+  function initDestSearchUI() {
+    const wrap = $("destSearchWrap"), inp = $("destSearchInput"), res = $("destSearchResults"), clearBtn = $("destSearchClear");
+    if (!wrap || !inp || !res || !clearBtn) return;
+    inp.addEventListener("focus", () => {
+      if (destPickerOpen && !destSearchOpen) openDestSearchDropdown();
+    });
+    inp.addEventListener("input", () => {
+      syncSearchClear();
+      if (!destPickerOpen) return;
+      if (!destSearchOpen) { openDestSearchDropdown(); return; }
+      prepareSearchQueryUI();
+      destSearchTimer = setTimeout(() => {
+        destSearchTimer = null;
+        if (destSearchOpen) dispatchSearchQuery();
+      }, 90);
+    });
+    inp.addEventListener("keydown", e => {
+      if (e.isComposing) return;
+      if (e.key === "Escape") {
+        if (destSearchOpen) { e.preventDefault(); e.stopPropagation(); closeDestSearchDropdown(true); }
+        return;
+      }
+      if (!destSearchOpen) return;
+      const n = destSearchShown.length;
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (!n) return;
+        destSearchActive = destSearchActive < 0 ? 0 : (destSearchActive + 1) % n;
+        syncSearchActiveRow(true);
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        if (!n) return;
+        destSearchActive = destSearchActive <= 0 ? n - 1 : destSearchActive - 1;
+        syncSearchActiveRow(true);
+      } else if (e.key === "Enter") {
+        e.preventDefault();
+        if (n) selectSearchResultAt(destSearchActive >= 0 && destSearchActive < n ? destSearchActive : 0);
+      }
+    });
+    clearBtn.addEventListener("click", () => {
+      if (!destPickerOpen) return;
+      const wasOpen = destSearchOpen;
+      inp.value = "";
+      syncSearchClear();
+      clearTimeout(destSearchTimer);
+      destSearchTimer = null;
+      if (wasOpen) {
+        inp.focus();
+        dispatchSearchQuery();
+      } else {
+        inp.focus();
+        if (!destSearchOpen) openDestSearchDropdown();
+      }
+    });
+    res.addEventListener("mousedown", e => {
+      if (e.target.closest(".dest-search-row")) e.preventDefault();
+    });
+    res.addEventListener("click", e => {
+      const row = e.target.closest(".dest-search-row");
+      if (!row) return;
+      const idx = Number(row.dataset.idx);
+      if (Number.isInteger(idx)) selectSearchResultAt(idx);
+    });
+    document.addEventListener("pointerdown", e => {
+      if (!destSearchOpen) return;
+      if (wrap.contains(e.target)) return;
+      closeDestSearchDropdown(true);
+    }, true);
+    window.addEventListener("online", () => {
+      if (!destPickerOpen) return;
+      // Retry regardless of whether the worker crashed: transient offline tile or
+      // TileJSON failures leave missing data that the next query/warm retries.
+      if (destSearchOpen) dispatchSearchQuery();
+      else warmSearchWorker(searchCenter());
+    });
   }
 
   // ----- map long-press to set meetup point -----
@@ -2177,11 +2864,16 @@
       mapMoving = false; syncNorth(); dirty = true;
       if (destPickerOpen) {
         $("destCrosshair").classList.remove("is-moving");
+        destSearchFlyTarget = null;
         positionDestCrosshair();
         updateDestPickerPoint(true);
       }
     });
-    map.on("idle", () => { if (destPickerOpen && !destLabelTouched) updateDestPickerPoint(true); });
+    map.on("idle", () => {
+      if (!destPickerOpen) return;
+      destSearchFlyTarget = null;
+      if (!destLabelTouched) updateDestPickerPoint(true);
+    });
     map.on("click", e => {
       if (Date.now() < suppressMapClickUntil) return;
       if (destPickerOpen) return;
@@ -3516,7 +4208,10 @@
   $("scrim").onclick = closeSheet;
   document.addEventListener("keydown", e => {
     if (e.key !== "Escape") return;
-    if (destPickerOpen) {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (destPickerOpen && destSearchOpen) {
+      closeDestSearchDropdown(true);
+    } else if (destPickerOpen) {
       closeDestPicker();
     } else if (!$("destCard").hidden) {
       closeDestCard();
@@ -3793,6 +4488,7 @@
     navigator.vibrate?.(8);
   };
   syncNoteUI();
+  initDestSearchUI();
   window.addEventListener("drift-auth", e => applyAuthState(e.detail));
   window.addEventListener("drift-social", () => renderSocialChrome());
   if (window.DriftAuth) applyAuthState({ configured: window.DriftAuth.configured, ready: window.DriftAuth.ready, user: window.DriftAuth.user });
