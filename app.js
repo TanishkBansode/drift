@@ -2827,10 +2827,7 @@
       mapCanvas.addEventListener("webglcontextlost", e => { e.preventDefault(); });
       mapCanvas.addEventListener("webglcontextrestored", () => { map.resize(); dirty = true; });
     }
-    const attrib = new maplibregl.AttributionControl({
-      compact: true,
-      customAttribution: 'Places data: <a href="./search-data/NOTICE.txt" target="_blank" rel="noopener">Overture Maps Foundation &amp; contributors</a> · <a href="./search-data/CDLA-Permissive-2.0.txt" target="_blank" rel="noopener">CDLA-Permissive-2.0</a> · <a href="./search-data/Apache-2.0.txt" target="_blank" rel="noopener">Apache-2.0</a> · <a href="./search-data/CC0-1.0.txt" target="_blank" rel="noopener">CC0-1.0</a>'
-    });
+    const attrib = new maplibregl.AttributionControl({ compact: true });
     map.addControl(attrib, "bottom-left");
     // MapLibre v4 renders <details open> and/or .maplibregl-compact-show on desktop.
     const collapseAttrib = () => {
