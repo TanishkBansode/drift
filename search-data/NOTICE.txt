@@ -1,0 +1,32 @@
+Drift Pune/PCMC destination-search supplement
+=============================================
+
+Source dataset
+--------------
+Overture Maps Foundation Places, release 2026-12-16.0
+https://docs.overturemaps.org/attribution/#places
+Data from Meta and Overture Maps Foundation, available under
+Community Data License Agreement - Permissive - Version 2.0 (CDLA-Permissive-2.0).
+The full license text is included in CDLA-Permissive-2.0.txt alongside this notice.
+
+Attribution
+-----------
+Overture Maps Foundation (overturemaps.org) and Meta.
+
+Changes made by Drift (2027-01-01)
+----------------------------------
+This file is a modified subset of the Overture Places data:
+- Filtered to a Pune / Pimpri-Chinchwad bounding box (73.62, 18.37, 74.05, 18.75).
+- Kept named, destination-relevant records sourced from Meta/Overture under
+  CDLA-Permissive-2.0; removed permanently closed and low-confidence records
+  (with a lower threshold for parks, outdoor, and cultural places).
+- Dropped exact-coordinate collision clusters containing four or more distinct
+  names, which are coarse locality/city-centroid geocodes rather than precise
+  place locations.
+- Normalized category labels, rounded coordinates, mapped confidence to a
+  search rank, and merged nearby duplicates with the same name and category
+  (including duplicate source records from the same provider record id).
+- Added alternative names from the source name fields and a small set of
+  curated search aliases, including "Dinosaur Garden" for Rajmata Jijau Garden.
+- Removed business contact, website, social, and address fields.
+- Re-encoded the subset as a compact JSON index for on-device search.

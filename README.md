@@ -16,4 +16,4 @@ npm install
 npm start
 ```
 
-Map tiles by [OpenFreeMap](https://openfreemap.org). Licensed under [MIT](LICENSE).
+Map tiles by [OpenFreeMap](https://openfreemap.org). Pune/PCMC place search data from [Overture Maps Foundation](https://overturemaps.org) and Meta, licensed under [CDLA-Permissive-2.0](search-data/CDLA-Permissive-2.0.txt) (see [NOTICE](search-data/NOTICE.txt)). Licensed under [MIT](LICENSE).

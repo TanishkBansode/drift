@@ -1,6 +1,6 @@
 // Drift Service Worker: Network-First for HTML/JS/navigation so users always
 // receive the latest deployment when online, falling back to cache only offline.
-const CACHE = "drift-shell-v20";
+const CACHE = "drift-shell-v21";
 const SHELL = [
   "/",
   "/index.html",
@@ -16,7 +16,9 @@ const SHELL = [
   "/icon-180.png",
   "/icon-192.png",
   "/icon-512.png",
-  "/icon-maskable-512.png"
+  "/icon-maskable-512.png",
+  "/search-data/NOTICE.txt",
+  "/search-data/CDLA-Permissive-2.0.txt"
 ];
 
 self.addEventListener("install", (event) => {
@@ -58,6 +60,20 @@ self.addEventListener("fetch", (event) => {
         if (res.ok) caches.open(CACHE).then((c) => c.put(req, res.clone()));
         return res;
       }))
+    );
+    return;
+  }
+
+  // Versioned local search data + license/notice: cache-first (fetched lazily by
+  // the search worker; the request URL never contains search query text).
+  if (url.pathname.startsWith("/search-data/")) {
+    event.respondWith(
+      caches.match(req).then((hit) => hit || fetch(req).then((res) => {
+        if (res.ok) caches.open(CACHE).then((c) => c.put(req, res.clone()));
+        return res;
+      }).catch(() =>
+        new Response("Offline", { status: 503, headers: { "Content-Type": "text/plain" } })
+      ))
     );
     return;
   }

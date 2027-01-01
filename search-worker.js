@@ -5,6 +5,12 @@ import Pbf from "https://cdn.jsdelivr.net/npm/pbf@4.0.1/+esm";
 import { VectorTile } from "https://cdn.jsdelivr.net/npm/@mapbox/vector-tile@2.0.3/+esm";
 
 const DEFAULT_TILEJSON = "https://tiles.openfreemap.org/planet";
+const SUPPLEMENT_URL = "/search-data/pune-places-2026-12-16.json";
+const SUPPLEMENT_TIMEOUT_MS = 6000;
+const SUPPLEMENT_RETRY_MS = 10000;
+const SUPPLEMENT_DETAIL_Z = 13;
+// Pune/PCMC search area with a little padding (west, south, east, north).
+const SUPPLEMENT_LOAD_BOUNDS = [73.45, 18.22, 74.22, 18.90];
 const FETCH_TIMEOUT_MS = 6000;
 const TILEJSON_TIMEOUT_MS = 8000;
 const MAX_FETCH_CONCURRENCY = 6;
@@ -58,11 +64,60 @@ let seedCount = 0;
 let nextEntityId = 1;
 let activeQuery = null; // latest query only (older reqIds are ignored by the app)
 let activeExpansion = null; // { key, reqId }
+let supplementState = "idle"; // idle | loading | ready | fail
+let supplementPromise = null;
+let supplementCount = 0;
+let supplementRetryAt = 0;
 
 function fetchWithTimeout(url, timeoutMs) {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), timeoutMs);
   return fetch(url, { signal: ac.signal }).finally(() => clearTimeout(timer));
+}
+
+function centerInSupplementBounds(center) {
+  if (!Array.isArray(center) || center.length < 2) return false;
+  const lng = center[0], lat = center[1];
+  return Number.isFinite(lng) && Number.isFinite(lat) &&
+    lng >= SUPPLEMENT_LOAD_BOUNDS[0] && lng <= SUPPLEMENT_LOAD_BOUNDS[2] &&
+    lat >= SUPPLEMENT_LOAD_BOUNDS[1] && lat <= SUPPLEMENT_LOAD_BOUNDS[3];
+}
+
+function supplementWaiting(center) {
+  return supplementState === "loading" && centerInSupplementBounds(center);
+}
+
+function maybeStartSupplement(center) {
+  if (!centerInSupplementBounds(center)) return;
+  if (supplementState === "ready" || supplementState === "loading") return;
+  if (supplementState === "fail" && Date.now() < supplementRetryAt) return;
+  startSupplementLoad();
+}
+
+function startSupplementLoad() {
+  if (supplementState === "loading") return supplementPromise;
+  if (supplementState === "ready") return Promise.resolve();
+  supplementState = "loading";
+  const p = (async () => {
+    try {
+      const res = await fetchWithTimeout(SUPPLEMENT_URL, SUPPLEMENT_TIMEOUT_MS);
+      if (!res || !res.ok) throw new Error("Supplement HTTP " + (res ? res.status : "error"));
+      const data = await res.json();
+      ingestSupplement(data);
+      supplementState = "ready";
+      supplementRetryAt = 0;
+    } catch (_) {
+      supplementState = "fail";
+      supplementRetryAt = Date.now() + SUPPLEMENT_RETRY_MS;
+    } finally {
+      supplementPromise = null;
+      // Wake a query that was waiting on the fix-sized Pune asset before settling.
+      if (activeQuery && activeQuery.phase === "waiting-inner") onCenterSettled();
+      emitStatus();
+    }
+  })();
+  supplementPromise = p;
+  return p;
 }
 
 function acquireFetchSlot() {
@@ -539,6 +594,7 @@ function addEntityRecord(r) {
   else if (layer === "park") { kind = "poi"; category = "Park"; }
   else if (layer === "water_name" || layer === "waterway") { kind = "poi"; category = "Water"; }
   else if (layer === "poi") { kind = "poi"; category = categoryForPoi(r.cls, r.subclass); }
+  else if (layer === "supplement") { kind = "poi"; category = cleanStr(r.category) || "Place"; }
   else return;
   const normName = normalizeText(r.raw);
   if (!normName) return;
@@ -558,7 +614,8 @@ function addEntityRecord(r) {
       aliases: new Set(), lat: r.lat, lng: r.lng, pts: Array.isArray(r.pts) ? r.pts.slice(0, 3) : null,
       rank: Number.isFinite(Number(r.rank)) ? Number(r.rank) : 99,
       cls: r.cls || "", subclass: r.subclass || "",
-      detail: incomingDetail, spec: incomingSpec
+      detail: incomingDetail, spec: incomingSpec,
+      supplementOnly: layer === "supplement"
     };
     entities.set(target.id, target);
     list.push(target);
@@ -577,10 +634,18 @@ function addEntityRecord(r) {
     }
     if (incomingDetail > target.detail) target.detail = incomingDetail;
     if (incomingSpec > target.spec) target.spec = incomingSpec;
+    if (layer !== "supplement") target.supplementOnly = false;
     const rk = Number(r.rank);
     if (Number.isFinite(rk) && rk < target.rank) target.rank = rk;
   }
   addAliasesFromNames(target.aliases, r);
+  if (Array.isArray(r.aliases)) {
+    for (const a of r.aliases) {
+      const cleaned = cleanStr(a);
+      if (!cleaned) continue;
+      for (const v of aliasVariants(cleaned)) target.aliases.add(v);
+    }
+  }
   if (layer === "aerodrome_label") {
     for (const code of [r.iata, r.icao]) {
       const c = cleanStr(code);
@@ -615,6 +680,33 @@ function ingestDecoded(decoded) {
     if (d.l === "transportation_name") addRoad(d);
     else addEntityRecord(d);
   }
+}
+
+// Fixed, same-origin Pune/PCMC places asset. Fetching it never includes query
+// text or coordinates; validation happens before any records are indexed.
+function ingestSupplement(data) {
+  if (!data || typeof data !== "object" || data.v !== 1 || !Array.isArray(data.features)) {
+    throw new Error("Invalid Pune supplement");
+  }
+  const records = [];
+  for (const f of data.features) {
+    if (!f || typeof f !== "object") continue;
+    const raw = cleanStr(f.n), category = cleanStr(f.c);
+    const lat = Number(f.y), lng = Number(f.x);
+    if (!raw || !category || !validLatLng(lat, lng)) continue;
+    const aliases = Array.isArray(f.a)
+      ? f.a.filter(a => typeof a === "string").map(a => cleanStr(a)).filter(Boolean).slice(0, 16)
+      : [];
+    const rank = Number(f.r);
+    records.push({
+      l: "supplement", raw, en: cleanStr(f.e), latin: "", intl: "",
+      category, cls: "", subclass: "", rank: Number.isFinite(rank) ? rank : 99,
+      lat, lng, z: SUPPLEMENT_DETAIL_Z, aliases
+    });
+  }
+  if (!records.length) throw new Error("Empty Pune supplement");
+  for (const r of records) addEntityRecord(r);
+  supplementCount += records.length;
 }
 
 // Ingest main-thread map source features so typing works before tiles arrive.
@@ -948,6 +1040,9 @@ function onCenterSettled() {
       return;
     }
   }
+  // Wait for the Pune supplement fetch to settle before declaring the query done;
+  // its finally callback re-enters onCenterSettled().
+  if (supplementWaiting(q.center)) return;
   // Warm finished; any still-missing tiles failed and remain retryable on the
   // next warm/query/online cycle. Settle the query with what we have now.
   handleInnerReady(q);
@@ -1107,7 +1202,7 @@ function scoreAlias(aliasNorm, qNorm, qTokens) {
   // Each query token must match a distinct name token (prefix/substring/fuzzy).
   const rec = (i, mask, allPrefix, anyFuzzy, acc) => {
     if (i === nq) {
-      const tier = allPrefix ? 560 : (anyFuzzy ? 270 : 430);
+      const tier = allPrefix ? 560 : (anyFuzzy ? 460 : 430);
       return tier > acc ? tier : acc;
     }
     const qt = qTokens[i];
@@ -1296,9 +1391,13 @@ function evaluateQuery(q) {
     if (!tier) continue;
     const near = nearestEntityPoint(ent, refLng, refLat);
     const util = UTILITY_CATEGORIES.has(ent.category);
-    const score = tier + entityBoost(ent) - distancePenalty(near.d);
+    // Keep OSM's canonical records ahead of same-named supplement entries, but
+    // allow genuine supplement-only matches (including fuzzy/typo matches) to
+    // surface instead of zeroing them out by distance.
+    const supplementPenalty = ent.supplementOnly ? (tier >= 700 ? 320 : 200) : 0;
+    const score = tier + entityBoost(ent) - supplementPenalty - distancePenalty(near.d);
     if (score <= 0) continue;
-    if (tier >= 400 && !util) strongCount++;
+    if (!util && tier >= 400 && (!ent.supplementOnly || tier >= 700)) strongCount++;
     cands.push({
       score, tier, d: near.d, kind: ent.kind, category: ent.category, rec: ent,
       lat: near.lat, lng: near.lng, name: chooseDisplayName(ent, qScript, false), norm: recordNorm(ent)
@@ -1343,6 +1442,7 @@ function indexStats() {
     entries: entities.size + roadList.length,
     places: places.length,
     seeds: seedCount,
+    supplement: supplementCount,
     warming: warmingSessions > 0,
     expanding: expansionCount > 0
   };
@@ -1389,6 +1489,7 @@ function handleWarm(msg) {
   if (tplState && tplState.status === "fail") templateStates.delete(url);
   lastCenter = center;
   startWarmCenter(center, url);
+  maybeStartSupplement(center);
   // Always announce warming, even when joining an already-running warm, so the
   // app's spinner state is accurate right after reopen.
   emitStatus();
@@ -1462,16 +1563,17 @@ function handleQuery(msg) {
     phase: "init", expansionKey: null
   };
   activeQuery = q;
+  maybeStartSupplement(center);
   const ev = evaluateQuery(q);
   const innerPending = countInnerPending(center, q.tileJsonUrl);
 
-  if (innerPending > 0) {
+  if (innerPending > 0 || supplementWaiting(center)) {
     q.phase = "waiting-inner";
-    // Report pending for ALL queries while inner tiles are still loading so the
-    // UI never flashes an empty/no-match state before warm settles; re-emit for
-    // the same reqId once done.
+    // Report pending for ALL queries while inner tiles or the Pune supplement
+    // are still loading so the UI never flashes an empty/no-match state before
+    // warm settles; re-emit for the same reqId once done.
     emitResults(q, ev.results, true, false);
-    startWarmCenter(center, q.tileJsonUrl);
+    if (innerPending > 0) startWarmCenter(center, q.tileJsonUrl);
     emitStatus();
     return;
   }
