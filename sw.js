@@ -1,6 +1,6 @@
 // Drift Service Worker: Network-First for HTML/JS/navigation so users always
 // receive the latest deployment when online, falling back to cache only offline.
-const CACHE = "drift-shell-v21";
+const CACHE = "drift-shell-v22";
 const SHELL = [
   "/",
   "/index.html",
@@ -18,7 +18,10 @@ const SHELL = [
   "/icon-512.png",
   "/icon-maskable-512.png",
   "/search-data/NOTICE.txt",
-  "/search-data/CDLA-Permissive-2.0.txt"
+  "/search-data/CDLA-Permissive-2.0.txt",
+  "/search-data/Apache-2.0.txt",
+  "/search-data/CC0-1.0.txt",
+  "/search-data/Foursquare-NOTICE.txt"
 ];
 
 self.addEventListener("install", (event) => {

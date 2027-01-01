@@ -2,8 +2,9 @@
 """Build Drift's compact Pune/PCMC destination-search supplement.
 
 Data source: Overture Maps Foundation Places (release 2026-12-16.0), using
-records derived from Meta and Overture confidence data under
-CDLA-Permissive-2.0.  Only search-relevant fields are retained.
+records from Overture's permissively licensed sources (Meta, Microsoft,
+Foursquare, AllThePlaces, and other CDLA contributors). Only search-relevant
+fields are retained. See search-data/NOTICE.txt for attribution and licenses.
 
 Example:
   python -m pip install --target /tmp/overturemaps overturemaps pyarrow
@@ -11,7 +12,7 @@ Example:
     --bbox=73.62,18.37,74.05,18.75 --release=2026-12-16.0 \
     -f geoparquet --type=place -o /tmp/overture-pune.parquet
   python tools/build-pune-places.py /tmp/overture-pune.parquet \
-    search-data/pune-places-2026-12-16.json
+    search-data/pune-places-2026-12-16-v2.json
 """
 import gzip
 import json
@@ -24,8 +25,12 @@ from collections import Counter
 RELEASE = "2026-12-16.0"
 GENERATED = "2027-01-01"
 BOUNDS = [73.62, 18.37, 74.05, 18.75]
-LICENSE = "CDLA-Permissive-2.0"
-ATTRIBUTION = "Overture Maps Foundation · Meta"
+LICENSES = ["CDLA-Permissive-2.0", "Apache-2.0", "CC0-1.0"]
+LICENSE = " / ".join(LICENSES)
+ATTRIBUTION = "Overture Maps Foundation · Meta · Microsoft · Foursquare · AllThePlaces · PinMeTo · DAC · Uberall · OpenTravel Alliance"
+# Every source in the extract is offered under one of these permissive licenses.
+# Rows with any unknown license are skipped so redistribution stays compliant.
+ALLOWED_LICENSES = {"CDLA-Permissive-2.0", "Apache-2.0", "CC0-1.0"}
 # Exact-coordinate clusters shared by many unrelated names come from coarse
 # locality/city-centroid geocoding in the source data (e.g. hundreds of places
 # collapsed onto one Pune centroid point); drop those records rather than show
@@ -84,19 +89,23 @@ BASIC_CATEGORY = {
     "public_transit_facility_or_service": "Bus Stop", "train_station": "Station", "airport": "Airport",
 }
 
-# Parks/outdoor/culture records get a lower confidence floor so newer/less-reviewed
-# public spaces (including Rajmata Jijau Garden) are still included. Other categories
-# require >= 0.65.
-LOW_CONFIDENCE_BASICS = {
-    "park", "garden", "amusement_park", "zoo", "aquarium", "playground", "nature_reserve",
-    "museum", "monument", "fort", "castle", "beach", "waterfall", "lake", "river",
-    "dog_park", "public_plaza",
+# Overture often files apartment complexes and housing societies under
+# historic_site/lodging/real_estate_service. Relabel those from the name so
+# apartments are searchable and displayed as apartments rather than landmarks.
+HOUSING_NAME_RE = re.compile(
+    r"\b(apartments?|housing|residen(?:cy|cies)|heights|towers?|villas?|enclaves?|society|chs|co[- ]?operative)\b",
+    re.I,
+)
+HOTEL_NAME_RE = re.compile(r"\b(hotel|oyo|treebo|fabhotel|flagship|lodge|lodging|inn|resort)\b", re.I)
+HOUSING_BASICS = {
+    "historic_site", "lodging", "real_estate_service", "housing_or_property_service",
+    "building_or_construction_service", "community_and_government", "private_lodging",
+    "home_service", "wellness_service", "social_or_community_service",
 }
-LOW_CONFIDENCE = 0.40
-STANDARD_CONFIDENCE = 0.65
 
-# A single verified common-name correction for the place this supplement was
-# originally requested to make searchable (OSM currently mislabels the way).
+# Verified common-name aliases for the places this supplement was requested to
+# make searchable. Add to the list when a local name differs in spelling/script
+# from the source name.
 CURATED = [
     (
         "rajmata jijau garden", 73.81747, 18.59174,
@@ -106,7 +115,28 @@ CURATED = [
             "Jijamata Udyan", "Jijamata Garden",
         ],
     ),
+    (
+        "shree sai english medium school", 73.81685, 18.59500,
+        [
+            "Shri Sai English Medium School", "Shri Sai English Medium School Pimple Gurav",
+            "Shree Sai English Medium School Pimple Gurav", "Shri Sai School Pimple Gurav",
+        ],
+    ),
+    (
+        "sai english medium school vaiduwasti pimple gurav", 73.81292, 18.59935,
+        [
+            "Sai English Medium School Pimple Gurav", "Shri Sai English Medium School Pimple Gurav",
+        ],
+    ),
 ]
+
+# Common Indian-English transliterations that differ by one or two letters.
+TRANSLIT_EQUIV = {
+    "shree": ("shri", "sri", "sree"),
+    "shri": ("shree", "sri", "sree"),
+    "sri": ("shri", "shree", "sree"),
+    "sree": ("shree", "shri", "sri"),
+}
 
 
 def normalize_name(s):
@@ -117,9 +147,48 @@ def normalize_name(s):
     return s
 
 
-def category_for(basic, taxonomy_primary):
+def title_category(basic):
+    if basic.startswith("b2b_"):
+        return "Business Service"
+    if basic in ("corporate_or_business_office", "corporate_office"):
+        return "Office"
+    return " ".join(w.capitalize() for w in basic.split("_") if w) or "Place"
+
+
+def residential_category(basic, name):
+    if basic in ("apartment", "condominium"):
+        return "Apartment"
+    if basic and basic not in HOUSING_BASICS:
+        return None
+    if HOTEL_NAME_RE.search(name):
+        return None
+    if HOUSING_NAME_RE.search(name):
+        return "Apartment"
+    return None
+
+
+def transliteration_aliases(name):
+    words = name.split()
+    out = []
+    for i, word in enumerate(words):
+        alts = TRANSLIT_EQUIV.get(word.lower().strip(".,"))
+        if not alts:
+            continue
+        for alt in alts:
+            variant = " ".join(words[:i] + [alt.capitalize()] + words[i + 1:])
+            if variant != name and variant not in out:
+                out.append(variant)
+    return out[:6]
+
+
+def category_for(basic, taxonomy_primary, name=""):
     basic = (basic or "").lower()
     tax = (taxonomy_primary or "").lower()
+    res = residential_category(basic, name)
+    if res:
+        return res
+    if not basic:
+        return "Place"
     if basic == "casual_eatery":
         if any(k in tax for k in ("bakery", "cupcake", "chocolatier", "donut", "candy")):
             return "Bakery"
@@ -142,7 +211,9 @@ def category_for(basic, taxonomy_primary):
         if "bus" in tax or "transit" in tax:
             return "Bus Stop"
         return "Station"
-    return BASIC_CATEGORY.get(basic)
+    if basic in ("real_estate_service", "housing_or_property_service"):
+        return "Real Estate"
+    return BASIC_CATEGORY.get(basic) or title_category(basic)
 
 
 def distance_m(a, b):
@@ -184,10 +255,9 @@ def main():
             if not name or row.get("operating_status") == "permanently_closed":
                 continue
             sources = row.get("sources") or []
-            datasets = {str(s.get("dataset") or "").lower() for s in sources}
             licenses = {str(s.get("license") or "") for s in sources}
-            # Keep only Meta + Overture-schema rows, all under CDLA-Permissive-2.0.
-            if "meta" not in datasets or not licenses <= {"CDLA-Permissive-2.0"}:
+            # Keep every permissively licensed source, not just Meta rows.
+            if not sources or not licenses or not licenses <= ALLOWED_LICENSES:
                 continue
             bbox = row.get("bbox") or {}
             lng, lat = bbox.get("xmin"), bbox.get("ymin")
@@ -201,11 +271,8 @@ def main():
             conf = float(row.get("confidence") or 0)
             basic = (row.get("basic_category") or "").lower()
             tax = row.get("taxonomy") or {}
-            cat = category_for(basic, tax.get("primary") or "")
+            cat = category_for(basic, tax.get("primary") or "", name)
             if not cat:
-                continue
-            min_conf = LOW_CONFIDENCE if basic in LOW_CONFIDENCE_BASICS else STANDARD_CONFIDENCE
-            if conf < min_conf:
                 continue
 
             common = names.get("common") or {}
@@ -217,6 +284,7 @@ def main():
                     aliases.append(rule["value"])
             aliases = [re.sub(r"\s+", " ", a).strip() for a in aliases]
             aliases = [a for a in dict.fromkeys(aliases) if a and a != name and len(a) <= 80]
+            aliases.extend(transliteration_aliases(name))
             en = common.get("en") if isinstance(common, dict) else None
             if isinstance(en, str):
                 en = re.sub(r"\s+", " ", en).strip()
@@ -231,16 +299,26 @@ def main():
                     for a in extra:
                         if a not in aliases:
                             aliases.append(a)
-            aliases = aliases[:12]
-            rank = max(1, min(15, round((1 - conf) * 20)))
-            meta = next((s for s in sources if str(s.get("dataset") or "").lower() == "meta"), {})
+            aliases = list(dict.fromkeys(a for a in aliases if a and a != name))[:16]
+            rank = max(1, min(20, round((1 - conf) * 20)))
+            providers = []
+            for src_info in sources:
+                ds = str(src_info.get("dataset") or "")
+                if ds.lower() == "overture":
+                    continue
+                rid = src_info.get("record_id")
+                if rid:
+                    providers.append((ds.lower(), str(rid), str(src_info.get("update_time") or "")))
+            providers.sort(key=lambda p: (p[0] != "meta", p[0], p[1]))
+            rid = f"{providers[0][0]}:{providers[0][1]}" if providers else ""
+            upd = max((p[2] for p in providers), default="")
             feat = {"n": name, "c": cat, "x": round(lng, 6), "y": round(lat, 6), "r": rank}
             if en:
                 feat["e"] = en
             if aliases:
                 feat["a"] = aliases
-            feat["_rid"] = str(meta.get("record_id") or "")
-            feat["_upd"] = str(meta.get("update_time") or "")
+            feat["_rid"] = rid
+            feat["_upd"] = upd
             rows.append(feat)
 
     # Prefer higher-confidence (lower rank) and fresher source records when merging.
@@ -277,7 +355,7 @@ def main():
                 if alias not in merged and alias not in (hit["n"], hit.get("e")):
                     merged.append(alias)
             if merged:
-                hit["a"] = merged[:12]
+                hit["a"] = merged[:16]
 
     for feat in deduped:
         feat.pop("_rid", None)
@@ -297,7 +375,7 @@ def main():
         fh.write(data)
     print(f"features={len(deduped)} raw={len(data)} gzip={len(gzip.compress(data, 9))}")
     print("categories:", Counter(f["c"] for f in deduped).most_common())
-    print("curated:", [f for f in deduped if f["n"] == "Rajmata Jijau Garden"])
+    print("curated:", [f for f in deduped if any("Dinosaur" in a for a in f.get("a", [])) or "Sai English Medium School" in f["n"]])
 
 
 if __name__ == "__main__":

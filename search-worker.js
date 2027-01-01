@@ -5,7 +5,7 @@ import Pbf from "https://cdn.jsdelivr.net/npm/pbf@4.0.1/+esm";
 import { VectorTile } from "https://cdn.jsdelivr.net/npm/@mapbox/vector-tile@2.0.3/+esm";
 
 const DEFAULT_TILEJSON = "https://tiles.openfreemap.org/planet";
-const SUPPLEMENT_URL = "/search-data/pune-places-2026-12-16.json";
+const SUPPLEMENT_URL = "/search-data/pune-places-2026-12-16-v2.json";
 const SUPPLEMENT_TIMEOUT_MS = 6000;
 const SUPPLEMENT_RETRY_MS = 10000;
 const SUPPLEMENT_DETAIL_Z = 13;
@@ -336,6 +336,55 @@ const ABBREV = {
   hosp: "hospital", stn: "station", pk: "park", univ: "university", sq: "square",
   mg: "marg", chauk: "chowk", chowck: "chowk"
 };
+
+// Filler words ignored while matching a longer query ("school in Pimple Gurav").
+const QUERY_FILLER = new Set(["in", "near", "at", "by", "the", "of", "and"]);
+
+// Extra searchable keywords for common supplement categories.
+const CATEGORY_KEYWORDS = {
+  Apartment: ["apartments", "flat", "flats", "housing society", "residential society"],
+  School: ["schools"],
+  Hospital: ["hospitals"],
+  Hotel: ["hotels"],
+  Restaurant: ["restaurants"],
+  College: ["colleges"],
+  Park: ["parks"],
+  Cafe: ["cafes", "coffee"],
+  "Place of Worship": ["temple", "temples", "church", "churches", "mosque", "mosques"]
+};
+
+function pluralizeWord(word) {
+  if (!word) return "";
+  if (/(s|x|z|ch|sh)$/.test(word)) return word + "es";
+  if (/[^aeiou]y$/.test(word)) return word.slice(0, -1) + "ies";
+  return word + "s";
+}
+
+const categoryKeywordCache = new Map();
+function categoryKeywordAliases(category) {
+  const raw = cleanStr(category);
+  if (!raw) return [];
+  let cached = categoryKeywordCache.get(raw);
+  if (cached) return cached;
+  cached = [];
+  if (raw !== "Place") {
+    const base = normalizeText(raw);
+    if (base) {
+      const out = new Set([base]);
+      const extra = CATEGORY_KEYWORDS[raw];
+      if (extra) for (const k of extra) out.add(normalizeText(k));
+      else {
+        const toks = base.split(" ");
+        const last = toks[toks.length - 1];
+        const plural = pluralizeWord(last);
+        if (plural && plural !== last) out.add([...toks.slice(0, -1), plural].join(" "));
+      }
+      cached = [...out].filter(Boolean);
+    }
+  }
+  categoryKeywordCache.set(raw, cached);
+  return cached;
+}
 
 function normalizeText(s) {
   if (typeof s !== "string") return "";
@@ -697,6 +746,7 @@ function ingestSupplement(data) {
     const aliases = Array.isArray(f.a)
       ? f.a.filter(a => typeof a === "string").map(a => cleanStr(a)).filter(Boolean).slice(0, 16)
       : [];
+    for (const kw of categoryKeywordAliases(category)) aliases.push(kw);
     const rank = Number(f.r);
     records.push({
       l: "supplement", raw, en: cleanStr(f.e), latin: "", intl: "",
@@ -1378,9 +1428,12 @@ function evaluateQuery(q) {
   const trimmed = q.text.trim();
   if (!trimmed) return { results: nearbyResults(refLng, refLat, qScript), strongCount: 0 };
 
-  const qNorm = aliasVariants(trimmed)[0] || normalizeText(trimmed);
-  if (!qNorm) return { results: nearbyResults(refLng, refLat, qScript), strongCount: 0 };
-  const qTokens = qNorm.split(" ").filter(Boolean);
+  const qNormRaw = aliasVariants(trimmed)[0] || normalizeText(trimmed);
+  if (!qNormRaw) return { results: nearbyResults(refLng, refLat, qScript), strongCount: 0 };
+  const rawTokens = qNormRaw.split(" ").filter(Boolean);
+  const matchTokens = rawTokens.filter(t => !QUERY_FILLER.has(t));
+  const qTokens = matchTokens.length ? matchTokens : rawTokens;
+  const qNorm = qTokens.join(" ");
   if (!qTokens.length) return { results: nearbyResults(refLng, refLat, qScript), strongCount: 0 };
 
   const cands = [];
@@ -1394,10 +1447,19 @@ function evaluateQuery(q) {
     // Keep OSM's canonical records ahead of same-named supplement entries, but
     // allow genuine supplement-only matches (including fuzzy/typo matches) to
     // surface instead of zeroing them out by distance.
-    const supplementPenalty = ent.supplementOnly ? (tier >= 700 ? 320 : 200) : 0;
+    const singleTokenRawExact = qTokens.length === 1 && normalizeText(ent.rawName) === qNorm;
+    let supplementPenalty = 0;
+    if (ent.supplementOnly) {
+      // Keep OSM canonical records ahead of same-named supplement entries. A
+      // supplement POI whose whole name is a single word equal to the query
+      // gets extra penalty so a locality/area match is not shadowed (e.g. a
+      // low-confidence hotel named "Hinjewadi" outranking the Hinjawadi area).
+      supplementPenalty = tier >= 1000 ? (singleTokenRawExact ? 700 : 450) : 200;
+    }
     const score = tier + entityBoost(ent) - supplementPenalty - distancePenalty(near.d);
     if (score <= 0) continue;
-    if (!util && tier >= 400 && (!ent.supplementOnly || tier >= 700)) strongCount++;
+    const strongSupplement = !ent.supplementOnly || (tier === 1000 && !singleTokenRawExact);
+    if (!util && tier >= 400 && strongSupplement) strongCount++;
     cands.push({
       score, tier, d: near.d, kind: ent.kind, category: ent.category, rec: ent,
       lat: near.lat, lng: near.lng, name: chooseDisplayName(ent, qScript, false), norm: recordNorm(ent)
@@ -1414,6 +1476,19 @@ function evaluateQuery(q) {
       score, tier, d: near.d, kind: "road", category: "Road", rec: road,
       lat: near.lat, lng: near.lng, name: chooseDisplayName(road, qScript, false), norm: road.key.split("|")[0]
     });
+  }
+  // If no canonical OSM POI/road matches, surface a matching area ahead of
+  // same-named/partially-named supplement POIs (e.g. "Hinjewadi" -> area).
+  let bestCanonicalNonArea = 0;
+  for (const c of cands) {
+    if (c.kind === "area") continue;
+    const supp = c.rec && c.rec.supplementOnly;
+    if (!supp && c.tier >= 400 && c.score > bestCanonicalNonArea) bestCanonicalNonArea = c.score;
+  }
+  if (bestCanonicalNonArea <= 0) {
+    for (const c of cands) {
+      if (c.kind === "area" && c.tier >= 400) c.score += 250;
+    }
   }
 
   cands.sort((a, b) => (b.score - a.score) || (a.d - b.d) || a.name.localeCompare(b.name));

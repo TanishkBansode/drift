@@ -22,7 +22,7 @@ const ROOT = __dirname;
 // Text responses are pre-compressed once at startup (memory-cached), so repeat
 // requests cost no CPU and transfer ~1/3 the bytes (app.js 51 KB -> ~17 KB).
 const FILES = new Map();
-for (const name of ["index.html", "app.js", "auth.js", "social.js", "relay.js", "router-worker.js", "search-worker.js", "config.js", "sw.js", "manifest.json", "favicon.svg", "icon-180.png", "icon-192.png", "icon-512.png", "icon-maskable-512.png", "search-data/pune-places-2026-12-16.json", "search-data/NOTICE.txt", "search-data/CDLA-Permissive-2.0.txt"]) {
+for (const name of ["index.html", "app.js", "auth.js", "social.js", "relay.js", "router-worker.js", "search-worker.js", "config.js", "sw.js", "manifest.json", "favicon.svg", "icon-180.png", "icon-192.png", "icon-512.png", "icon-maskable-512.png", "search-data/pune-places-2026-12-16-v2.json", "search-data/NOTICE.txt", "search-data/CDLA-Permissive-2.0.txt", "search-data/Apache-2.0.txt", "search-data/CC0-1.0.txt", "search-data/Foursquare-NOTICE.txt"]) {
   try {
     const data = fs.readFileSync(path.join(ROOT, name));
     const etag = `"${crypto.createHash("sha1").update(data).digest("hex").slice(0, 16)}"`;
