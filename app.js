@@ -13,7 +13,15 @@
       roadMinor: "#1b232e",
       roadMajor: "#25303f",
       s1: "#1a222d",
+      mid: "#202b39",
       top: "#263242",
+      sky: "#0a1018",
+      horizon: "#1b2838",
+      fog: "#0f141b",
+      lightColor: "#b9c7d9",
+      lightIntensity: 0.35,
+      shadow: "#000000",
+      shadowOpacity: 0.35,
       label: "#94a3b8",
       halo: "#0f141b"
     },
@@ -24,7 +32,15 @@
       roadMinor: "#f4f3ef",
       roadMajor: "#ffffff",
       s1: "#cfccc5",
+      mid: "#e3e0da",
       top: "#f7f5f1",
+      sky: "#cfe0ee",
+      horizon: "#f0ede8",
+      fog: "#e8e6e1",
+      lightColor: "#ffffff",
+      lightIntensity: 0.55,
+      shadow: "#111827",
+      shadowOpacity: 0.14,
       label: "#475069",
       halo: "#e8e6e1"
     }
@@ -63,7 +79,7 @@
         if (seq !== styleSeq) return;
         map.jumpTo({ center, zoom, pitch, bearing });
         const vis = map.getPitch() > 8;
-        if (map.getLayer("bld")) map.setLayoutProperty("bld", "visibility", vis ? "visible" : "none");
+        for (const id of ["bld", "bld-shadow"]) if (map.getLayer(id)) map.setLayoutProperty(id, "visibility", vis ? "visible" : "none");
         map.resize();
         dirty = true;
       });
@@ -2773,6 +2789,20 @@
     return {
       version: 8, glyphs: "https://tiles.openfreemap.org/fonts/{fontstack}/{range}.pbf",
       sources: { o: { type: "vector", url: TILE_JSON_URL } },
+      sky: {
+        "sky-color": C.sky,
+        "horizon-color": C.horizon,
+        "fog-color": C.fog,
+        "sky-horizon-blend": 0.5,
+        "horizon-fog-blend": 0.8,
+        "fog-ground-blend": 0.65
+      },
+      light: {
+        anchor: "viewport",
+        position: [1.5, 210, 35],
+        color: C.lightColor,
+        intensity: C.lightIntensity
+      },
       layers: [
         { id: "bg", type: "background", paint: { "background-color": C.land } },
         l("green", "fill", "landcover", { "fill-color": C.park }, { filter: ["match", ["get", "class"], ["grass", "wood"], true, false] }),
@@ -2780,7 +2810,8 @@
         l("water", "fill", "water", { "fill-color": C.water }),
         l("road-minor", "line", "transportation", { "line-color": C.roadMinor, "line-width": ["interpolate", ["exponential", 1.6], ["zoom"], 11, .5, 18, ["match", ["get", "class"], ["path", "track"], 4, 14]] }, { filter: ["all", ["==", ["geometry-type"], "LineString"], ["!", ["match", ["get", "class"], ["motorway", "trunk", "primary", "secondary"], true, false]]], layout: { "line-cap": "round", "line-join": "round" } }),
         l("road-major", "line", "transportation", { "line-color": C.roadMajor, "line-width": ["interpolate", ["exponential", 1.6], ["zoom"], 11, .8, 18, ["match", ["get", "class"], ["motorway", "trunk", "primary"], 30, 22]] }, { filter: ["all", ["==", ["geometry-type"], "LineString"], ["match", ["get", "class"], ["motorway", "trunk", "primary", "secondary"], true, false]], layout: { "line-cap": "round", "line-join": "round" } }),
-        l("bld", "fill-extrusion", "building", { "fill-extrusion-color": ["interpolate", ["linear"], h, 0, C.s1, 60, C.top], "fill-extrusion-height": h, "fill-extrusion-base": ["coalesce", ["get", "render_min_height"], 0], "fill-extrusion-opacity": .92 }, { minzoom: 15 }),
+        l("bld-shadow", "fill", "building", { "fill-color": C.shadow, "fill-opacity": C.shadowOpacity, "fill-translate": [3, 3], "fill-translate-anchor": "viewport" }),
+        l("bld", "fill-extrusion", "building", { "fill-extrusion-color": ["interpolate", ["linear"], h, 0, C.s1, 25, C.mid, 80, C.top], "fill-extrusion-height": ["interpolate", ["linear"], ["zoom"], 14.5, 0, 15.5, h], "fill-extrusion-base": ["coalesce", ["get", "render_min_height"], 0], "fill-extrusion-opacity": 1, "fill-extrusion-vertical-gradient": true }, { minzoom: 14.5 }),
         l("street", "symbol", "transportation_name", label, { minzoom: 14, layout: { ...text, "text-size": 13, "symbol-placement": "line" } }),
         l("place", "symbol", "place", label, { layout: { ...text, "text-size": 14 } }),
         l("park-label", "symbol", "park", label, { minzoom: 13, layout: { ...text, "text-size": 12 } }),
@@ -2853,7 +2884,7 @@
       $("tilt").setAttribute("aria-pressed", String(is3d));
       $("tilt").setAttribute("aria-label", is3d ? "Switch to 2D" : "Switch to 3D");
       const vis = map.getPitch() > 8;
-      if (vis !== bldVis) { bldVis = vis; if (map.getLayer("bld")) map.setLayoutProperty("bld", "visibility", vis ? "visible" : "none"); }
+      if (vis !== bldVis) { bldVis = vis; for (const id of ["bld", "bld-shadow"]) if (map.getLayer(id)) map.setLayoutProperty(id, "visibility", vis ? "visible" : "none"); }
     });
     map.on("move", () => { viewVer++; dirty = true; });
     map.on("movestart", () => {
